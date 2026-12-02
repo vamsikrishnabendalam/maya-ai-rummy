@@ -164,6 +164,7 @@ class GameTableNotifier extends StateNotifier<GameTableState> {
   final BotStrategyEngine _botStrategy = BotStrategyEngine();
   OpponentThreatTracker _opponentThreatTracker = OpponentThreatTracker();
   Timer? _turnCountdownTimer;
+  int _dealGeneration = 0;
 
   GameTableNotifier(this._ref)
       : super(GameTableState(
@@ -208,11 +209,22 @@ class GameTableNotifier extends StateNotifier<GameTableState> {
           state.selectedCard != state.gameState.cardDrawnFromOpenThisTurn);
 
   bool get canDiscardAndDeclare =>
-      isHumanTurn &&
-      isDiscardPhase &&
       state.selectedCard != null &&
-      !state.isRoundOver &&
-      !state.isAwaitingHumanDeclarationShow;
+      canFinishWith(state.selectedCard);
+
+  bool canFinishWith(Card? finishCard) {
+    if (!isHumanTurn || !isDiscardPhase || state.isRoundOver ||
+        state.isHandLocked || state.isAwaitingHumanDeclarationShow) {
+      return false;
+    }
+    final hand = humanPlayer.hand.toSet();
+    final groupedCards = _allGroupedCards();
+    return hand.length == 14 &&
+        groupedCards.length == hand.length &&
+        groupedCards.toSet().length == hand.length &&
+        groupedCards.every(hand.contains) &&
+        (finishCard == null || hand.contains(finishCard));
+  }
 
   Player get humanPlayer {
     return state.gameState.players.firstWhere(
@@ -468,14 +480,19 @@ class GameTableNotifier extends StateNotifier<GameTableState> {
     if (!mounted || state.isRoundOver || !isHumanTurn) return;
     if (state.gameSettings.turnTimerSeconds <= 0) return; // Safeguard No Limit
     if (isDrawPhase) {
-      drawFromClosedDeck();
+      if (state.gameState.closedDeck.isEmpty && state.gameState.openPile.length == 1) {
+        drawFromOpenDeck();
+      } else {
+        drawFromClosedDeck();
+      }
       if (state.gameSettings.turnTimerSeconds > 0) {
         _startTurnCountdown(reset: true);
       }
     } else if (isDiscardPhase) {
-      Card? toDiscard = state.selectedCard;
+      final openDraw = state.gameState.cardDrawnFromOpenThisTurn;
+      Card? toDiscard = state.selectedCard == openDraw ? null : state.selectedCard;
       if (toDiscard == null) {
-        final allCards = _allGroupedCards();
+        final allCards = _allGroupedCards().where((card) => card != openDraw).toList();
         if (allCards.isNotEmpty) {
           final candidates = List<Card>.from(allCards);
           candidates.sort((a, b) => Scoring.getCardValue(b, effectiveHumanWildJoker).compareTo(Scoring.getCardValue(a, effectiveHumanWildJoker)));
@@ -639,6 +656,7 @@ class GameTableNotifier extends StateNotifier<GameTableState> {
   // --------------- Game Setup & Actions ---------------
 
   void startNewGame() {
+    _dealGeneration++;
     _engine = GameEngine();
     _groupIdCounter = 0;
     _opponentThreatTracker = OpponentThreatTracker();
@@ -748,6 +766,7 @@ class GameTableNotifier extends StateNotifier<GameTableState> {
   }
 
   void startNextRound() {
+    _dealGeneration++;
     _engine = GameEngine();
     _groupIdCounter = 0;
     _opponentThreatTracker = OpponentThreatTracker();
@@ -870,8 +889,9 @@ class GameTableNotifier extends StateNotifier<GameTableState> {
 
     // If non-dealer is Maya Bot (firstPlayerIndex == 1), automatically trigger its first turn
     if (firstPlayerIndex == 1) {
+      final deal = _dealGeneration;
       Future.delayed(const Duration(milliseconds: 1400), () {
-        if (mounted && !state.isRoundOver) {
+        if (mounted && deal == _dealGeneration && !state.isRoundOver) {
           _triggerAITurn();
         }
       });
@@ -915,6 +935,7 @@ class GameTableNotifier extends StateNotifier<GameTableState> {
 
   void drawFromClosedDeck() {
     if (!isHumanTurn || !isDrawPhase || state.isHandLocked || state.isRoundOver) return;
+    if (state.gameState.closedDeck.isEmpty && state.gameState.openPile.length <= 1) return;
 
     final action = DrawFromClosedDeck(
       playerId: 'human_player',
@@ -1171,12 +1192,14 @@ class GameTableNotifier extends StateNotifier<GameTableState> {
   // --------------- Discard & Declare Flow ---------------
 
   HandPartitionResult discardAndDeclareSelectedCard([Card? explicitCard]) {
+    Card? cardToDiscard = explicitCard ?? state.selectedCard;
+    if (!canFinishWith(cardToDiscard)) {
+      throw StateError('A finish requires the current 14-card hand on your discard turn.');
+    }
     _turnCountdownTimer?.cancel();
     state = state.copyWith(isHandLocked: true);
 
-    Card? cardToDiscard = explicitCard ?? state.selectedCard;
-    final allCards = _allGroupedCards();
-    if (cardToDiscard == null && allCards.length == 14) {
+    if (cardToDiscard == null) {
       final deadwoodGroup = state.cardGroups.firstWhere(
         (g) => g.type == CardGroupType.deadwood && g.cards.isNotEmpty,
         orElse: () => state.cardGroups.last,
@@ -1210,13 +1233,10 @@ class GameTableNotifier extends StateNotifier<GameTableState> {
 
     final aiHand = aiPlayer.hand;
     // Optimally partition AI hand using HandPartitioner to find minimum count with best joker arrangement
-    final aiOptimalPartition = HandPartitioner.findBestPartition(
-      aiHand,
-      effectiveBotWildJoker,
-    );
     // On opponent wrong show, the winner gets 0 points!
     final int aiRoundScore = isHumanValid
-        ? aiOptimalPartition.penaltyScore
+        ? HandPartitioner.calculateOptimalDeadwood(aiHand, effectiveBotWildJoker,
+            maxPenalty: state.gameSettings.fullCountPenalty)
         : 0;
 
     final newHumanPlayer = Player(
@@ -1294,7 +1314,8 @@ class GameTableNotifier extends StateNotifier<GameTableState> {
       };
     }).toList();
 
-    final botHandGroups = aiOptimalPartition.groups.map((g) {
+    final botDisplayGroups = HandPartitioner.findBestPartition(aiHand, effectiveBotWildJoker).groups;
+    final botHandGroups = botDisplayGroups.map((g) {
       final grpScore = Scoring.calculateHandDeadwood(groups: [g.cards], wildJoker: wildJokerCard);
       return {
         'label': g.label,
@@ -1305,13 +1326,13 @@ class GameTableNotifier extends StateNotifier<GameTableState> {
     }).toList();
 
     final String humanSummaryStr = remainingGroups.map((g) => '${g.label}: [${g.cards.join(" ")}]').join(' | ');
-    final String botSummaryStr = aiOptimalPartition.groups.map((g) => '${g.label}: [${g.cards.join(" ")}]').join(' | ');
+    final String botSummaryStr = botDisplayGroups.map((g) => '${g.label}: [${g.cards.join(" ")}]').join(' | ');
 
     final String eventDetails = isHumanValid
         ? 'Valid declaration verified (${partitionResult.pureSequenceCount} pure seq, ${partitionResult.totalSequenceCount} total seq).\n'
           'Final Cards & Counts upon Declaration:\n'
           '• Human (Winner: 0 pts): $humanSummaryStr\n'
-          '• Maya Bot (Rearranged to least count: $aiRoundScore pts): $botSummaryStr'
+          '• Maya Bot (Round score: $aiRoundScore pts): $botSummaryStr'
         : 'Invalid declaration (Wrong Show): ${partitionResult.errorMessage}. Human penalized ${state.gameSettings.fullCountPenalty} pts.\n'
           'Final Cards & Counts upon Declaration:\n'
           '• Human (Wrong Show: ${state.gameSettings.fullCountPenalty} pts): $humanSummaryStr\n'
@@ -1603,8 +1624,13 @@ class GameTableNotifier extends StateNotifier<GameTableState> {
   // --------------- AI Turn ---------------
 
   void _triggerAITurn() {
+    final deal = _dealGeneration;
+    final turn = state.gameState.turnNumber;
+    bool isCurrentTurn(GamePhase phase) => mounted && deal == _dealGeneration &&
+        !state.isRoundOver && state.gameState.currentPlayerId == 'ai_bot_1' &&
+        state.gameState.turnNumber == turn && state.gameState.phase == phase;
     Future.delayed(const Duration(milliseconds: 1000), () {
-      if (!mounted || state.isRoundOver) return;
+      if (!isCurrentTurn(GamePhase.DRAW_PHASE)) return;
 
       final aiPlayerState =
           state.gameState.players.firstWhere((p) => p.id == 'ai_bot_1');
@@ -1640,7 +1666,9 @@ class GameTableNotifier extends StateNotifier<GameTableState> {
         useStrategySwitching: state.aiLevel != AILevel.beginner,
       );
       final drawResult = _botStrategy.decideDraw(knowledge, aiConfig, _opponentThreatTracker);
-      final bool chooseOpen = drawResult.choice == DrawChoice.openPile && state.gameState.openPile.isNotEmpty;
+      final bool chooseOpen = state.gameState.openPile.isNotEmpty &&
+          (drawResult.choice == DrawChoice.openPile ||
+            (state.gameState.closedDeck.isEmpty && state.gameState.openPile.length == 1));
       final Card? openCard = state.gameState.openPile.isNotEmpty ? state.gameState.openPile.last : null;
 
       GameState stateAfterDraw;
@@ -1713,7 +1741,7 @@ class GameTableNotifier extends StateNotifier<GameTableState> {
 
       // Discard decision after 1100ms
       Future.delayed(const Duration(milliseconds: 1100), () {
-        if (!mounted || state.isRoundOver) return;
+        if (!isCurrentTurn(GamePhase.DISCARD_PHASE)) return;
 
         final handWith14 = state.gameState.players
             .firstWhere((p) => p.id == 'ai_bot_1')

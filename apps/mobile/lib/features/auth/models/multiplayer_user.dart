@@ -25,6 +25,9 @@ class MultiplayerUser {
   final int currentStreak;
   final int bestWinStreak;
   final String? lastRewardDate; // YYYY-MM-DD
+  final String? challengeDate;
+  final int challengeWins;
+  final String? lastChallengeClaimDate;
   final bool isProfileComplete;
   final bool isGuest;
   final DateTime? createdAt;
@@ -57,6 +60,9 @@ class MultiplayerUser {
     this.currentStreak = 0,
     this.bestWinStreak = 0,
     this.lastRewardDate,
+    this.challengeDate,
+    this.challengeWins = 0,
+    this.lastChallengeClaimDate,
     this.isProfileComplete = false,
     this.isGuest = false,
     this.createdAt,
@@ -130,6 +136,9 @@ class MultiplayerUser {
       currentStreak: currentStreak ?? this.currentStreak,
       bestWinStreak: bestWinStreak ?? this.bestWinStreak,
       lastRewardDate: lastRewardDate ?? this.lastRewardDate,
+      challengeDate: challengeDate,
+      challengeWins: challengeWins,
+      lastChallengeClaimDate: lastChallengeClaimDate,
       isProfileComplete: isProfileComplete ?? this.isProfileComplete,
       isGuest: isGuest ?? this.isGuest,
       createdAt: createdAt ?? this.createdAt,
@@ -211,6 +220,9 @@ class MultiplayerUser {
       currentStreak: json['currentStreak'] ?? stats['currentStreak'] ?? 0,
       bestWinStreak: json['bestWinStreak'] ?? stats['bestWinStreak'] ?? 0,
       lastRewardDate: json['lastRewardDate'],
+      challengeDate: json['challengeDate'],
+      challengeWins: (json['challengeWins'] as num?)?.toInt() ?? 0,
+      lastChallengeClaimDate: json['lastChallengeClaimDate'],
       isProfileComplete: json['isProfileComplete'] ?? (json['email'] != null && !(json['isGuest'] ?? false)),
       isGuest: json['isGuest'] ?? false,
       createdAt: parseDate(json['createdAt']),

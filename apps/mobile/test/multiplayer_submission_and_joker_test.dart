@@ -234,6 +234,7 @@ void main() {
       expect(desyncGame.isDrawPhase, isFalse, reason: 'Holding 14 cards must never be in Draw Phase');
       expect(desyncGame.isDiscardPhase, isTrue, reason: 'Holding 14 cards must always be in Discard Phase');
 
+      service.setMockPrivateHand(desyncGame.gameId, 'user_cj', fourteenCards);
       service.setMockGame(desyncGame);
       final notifier = container.read(multiplayerGameProvider.notifier);
       notifier.state = notifier.state.copyWith(
@@ -317,6 +318,7 @@ void main() {
         myHand: fourteenCardsWithPureSeq,
       );
 
+      service.setMockPrivateHand(closedGame.gameId, 'user_1', fourteenCardsWithPureSeq);
       service.setMockGame(closedGame);
       final notifier = container.read(multiplayerGameProvider.notifier);
       notifier.state = notifier.state.copyWith(

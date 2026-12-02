@@ -1,11 +1,47 @@
 name: CI
 on: [pull_request]
 jobs:
-  test:
+  dart:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        package: [game-engine, ai-engine]
+    defaults:
+      run:
+        working-directory: packages/${{ matrix.package }}
     steps:
-      - uses: actions/checkout@v3
-      - name: Setup Dart
-        uses: dart-lang/setup-dart@v1
+      - uses: actions/checkout@v4
+      - uses: dart-lang/setup-dart@v1
       - run: dart pub get
       - run: dart test
+  flutter:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/mobile
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - run: flutter pub get
+      - run: flutter test
+  firebase:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: functions
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: functions/package-lock.json
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - run: npm ci
+      - run: npm test
+      - run: npx --no-install firebase emulators:exec --config ../firebase.json --project demo-maya-rummy --only auth,firestore,functions "node test/firebase.integration.js"

@@ -24,6 +24,8 @@ import '../../providers/game_provider.dart';
 import '../../providers/game_ui_provider.dart';
 
 import '../widgets/game_table_background.dart';
+import '../widgets/table_theme_picker.dart';
+import '../../providers/table_theme_provider.dart';
 
 import '../widgets/opponent_panel.dart';
 
@@ -158,6 +160,7 @@ class GameTableScreen extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final tableTheme = ref.watch(tableThemeProvider);
     ref.listen<GameTableState>(gameTableProvider, (previous, next) {
       if (next.isAwaitingHumanDeclarationShow &&
           (previous == null || !previous.isAwaitingHumanDeclarationShow)) {
@@ -424,6 +427,7 @@ class GameTableScreen extends ConsumerWidget {
       return Scaffold(
         backgroundColor: Colors.transparent,
         body: GameTableBackground(
+          theme: tableTheme,
           child: _buildMobileLandscapeLayout(
             context,
             ref,
@@ -450,6 +454,7 @@ class GameTableScreen extends ConsumerWidget {
     return Scaffold(
       backgroundColor: Colors.transparent,
       body: GameTableBackground(
+        theme: tableTheme,
         child: Stack(
           children: [
             // 1. Center 3D Table Surface & Maya
@@ -545,7 +550,7 @@ class GameTableScreen extends ConsumerWidget {
                           hasSecondLife: notifier.hasHumanSecondLife,
                           points: displayScore,
                           isMyTurn: isHumanTurn,
-                          turnSeconds: tableState.turnSecondsRemaining,
+                          turnSeconds: tableState.gameSettings.turnTimerSeconds == 0 ? null : tableState.turnSecondsRemaining,
                           instructionText: toastMessage,
                         ),
                       ),
@@ -926,7 +931,7 @@ class GameTableScreen extends ConsumerWidget {
                           Align(
                             alignment: Alignment.centerRight,
                             child: Text(
-                              'DEADWOOD: $displayScore PTS',
+                              'PENALTY: $displayScore PTS',
                               style: GoogleFonts.outfit(
                                 fontSize: 9.5,
                                 fontWeight: FontWeight.w800,
@@ -1960,6 +1965,7 @@ class GameTableScreen extends ConsumerWidget {
               child: Material(
                 color: Colors.transparent,
                 child: Container(
+                  constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(ctx).height - 60),
                   width: 205,
                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
                   decoration: BoxDecoration(
@@ -1982,7 +1988,8 @@ class GameTableScreen extends ConsumerWidget {
                       ),
                     ],
                   ),
-                  child: Column(
+                  child: SingleChildScrollView(
+                    child: Column(
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
@@ -2036,6 +2043,15 @@ class GameTableScreen extends ConsumerWidget {
                         },
                       ),
                       _buildMenuButton(
+                        icon: Icons.palette_outlined,
+                        iconColor: AppColors.accent,
+                        title: 'Table theme',
+                        onTap: () {
+                          Navigator.of(ctx).pop();
+                          showTableThemePicker(context);
+                        },
+                      ),
+                      _buildMenuButton(
                         icon: Icons.history_rounded,
                         iconColor: const Color(0xFFA78BFA),
                         title: 'Action Logs',
@@ -2055,6 +2071,7 @@ class GameTableScreen extends ConsumerWidget {
                         },
                       ),
                     ],
+                    ),
                   ),
                 ),
               ),
@@ -2076,8 +2093,8 @@ class GameTableScreen extends ConsumerWidget {
       onTap: onTap,
       borderRadius: BorderRadius.circular(8),
       child: Container(
-        height: 36,
-        padding: const EdgeInsets.symmetric(horizontal: 10),
+        constraints: const BoxConstraints(minHeight: 36),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
         margin: const EdgeInsets.symmetric(vertical: 2.5),
         decoration: BoxDecoration(
           color: isDestructive ? const Color(0x22EF4444) : const Color(0x18FFFFFF),
@@ -2091,15 +2108,16 @@ class GameTableScreen extends ConsumerWidget {
           children: [
             Icon(icon, color: iconColor, size: 16),
             const SizedBox(width: 10),
-            Text(
-              title,
-              style: GoogleFonts.outfit(
-                color: isDestructive ? const Color(0xFFFCA5A5) : Colors.white,
-                fontSize: 12.5,
-                fontWeight: FontWeight.w700,
+            Expanded(
+              child: Text(
+                title,
+                style: GoogleFonts.outfit(
+                  color: isDestructive ? const Color(0xFFFCA5A5) : Colors.white,
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                ),
               ),
             ),
-            const Spacer(),
             Icon(
               Icons.chevron_right_rounded,
               color: isDestructive ? const Color(0x66FCA5A5) : Colors.white30,
@@ -2816,6 +2834,14 @@ class GameTableScreen extends ConsumerWidget {
         tableState.gameSettings.jokerMode != 'OPEN' &&
         !tableState.hasHumanOpenedJoker;
 
+    if (MediaQuery.sizeOf(context).width < 720) {
+      return CompactTableHeader(
+        detail: tableState.gameSettings.gameMode,
+        status: toastMessage,
+        onMenu: () => _showMobileGameMenu(context, ref),
+      );
+    }
+
     return Container(
       padding: EdgeInsets.only(
         top: MediaQuery.of(context).padding.top + (isDesktop ? 6 : 4),
@@ -2922,6 +2948,7 @@ class GameTableScreen extends ConsumerWidget {
               Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
+                  const TableThemeButton(),
                   // Top Right Scorecard Button for Mid-Game / Round Review
                   InkWell(
                     onTap: () => _openScoreCard(context, ref),
@@ -3465,7 +3492,7 @@ class GameTableScreen extends ConsumerWidget {
               hasSecondLife: notifier.hasHumanSecondLife,
               points: displayScore,
               isMyTurn: isHumanTurn,
-              turnSeconds: tableState.turnSecondsRemaining,
+              turnSeconds: tableState.gameSettings.turnTimerSeconds == 0 ? null : tableState.turnSecondsRemaining,
             ),
           ],
         ),
@@ -3571,7 +3598,7 @@ class GameTableScreen extends ConsumerWidget {
             hasSecondLife: notifier.hasHumanSecondLife,
             points: displayScore,
             isMyTurn: isHumanTurn,
-            turnSeconds: tableState.turnSecondsRemaining,
+            turnSeconds: tableState.gameSettings.turnTimerSeconds == 0 ? null : tableState.turnSecondsRemaining,
           ),
         ],
       ),
@@ -4479,6 +4506,7 @@ class GameTableScreen extends ConsumerWidget {
   void _handleDiscardAndDeclare(BuildContext context, WidgetRef ref,
       {Card? finishCard}) {
     final notifier = ref.read(gameTableProvider.notifier);
+    if (!notifier.canFinishWith(finishCard ?? ref.read(gameTableProvider).selectedCard)) return;
     final openJoker = notifier.wildJokerCard;
     final result = notifier.discardAndDeclareSelectedCard(finishCard);
     final tableState = ref.read(gameTableProvider);

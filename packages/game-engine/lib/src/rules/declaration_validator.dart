@@ -21,6 +21,10 @@ class DeclarationValidator {
   /// If groups are supplied, validates them. If the groups are invalid,
   /// also searches for any valid 13-card partition in the combined hand.
   ValidationResult validate(List<List<Card>> groups, Card? wildJoker) {
+    final allCards = groups.expand((group) => group).toList();
+    if (allCards.map((card) => card.toInt()).toSet().length != allCards.length) {
+      return ValidationResult(false, 80, errorMessage: 'A card cannot appear more than once');
+    }
     // 1. Evaluate explicit groups
     final explicitResult = HandPartitioner.evaluateGroups(groups, wildJoker);
     if (explicitResult.isValidDeclaration) {
@@ -32,9 +36,8 @@ class DeclarationValidator {
     }
 
     // 2. If visual groups fail, check if the cards can form any valid partition
-    final allCards = groups.expand((g) => g).toList();
     if (allCards.length == 13) {
-      final autoPartition = HandPartitioner.findValidPartition(allCards, wildJoker);
+      final autoPartition = HandPartitioner.findCompletePartition(allCards, wildJoker);
       if (autoPartition.isValidDeclaration) {
         return ValidationResult(
           true,

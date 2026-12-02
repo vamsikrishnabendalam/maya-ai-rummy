@@ -5,6 +5,9 @@ import 'package:flutter/foundation.dart';
 /// Prevents concurrent transaction contention storms, race conditions, and deadlocks.
 /// Automatically detects and drops stale turn actions if the turn has already advanced.
 class MultiplayerActionQueue {
+  MultiplayerActionQueue({this.actionTimeout = const Duration(seconds: 20)});
+
+  final Duration actionTimeout;
   final List<_QueuedAction> _queue = [];
   bool _isProcessing = false;
 
@@ -39,33 +42,26 @@ class MultiplayerActionQueue {
     if (_isProcessing || _queue.isEmpty) return;
     _isProcessing = true;
 
-    while (_queue.isNotEmpty) {
-      final action = _queue.removeAt(0);
+    try {
+      while (_queue.isNotEmpty) {
+        final action = _queue.removeAt(0);
 
-      // Check for turn staleness
-      if (action.expectedTurnNumber != null && action.currentTurnNumberGetter != null) {
-        final currentTurn = action.currentTurnNumberGetter!();
-        if (currentTurn > action.expectedTurnNumber!) {
-          debugPrint(
-            '[MultiplayerActionQueue] Dropping stale action ${action.actionType} '
-            '(expected turn ${action.expectedTurnNumber}, current turn $currentTurn)',
-          );
-          action.completeError(
-            StateError('Stale action: Turn has already progressed from ${action.expectedTurnNumber} to $currentTurn'),
-          );
-          continue;
+        try {
+          final currentTurn = action.currentTurnNumberGetter?.call();
+          final expectedTurn = action.expectedTurnNumber;
+          if (expectedTurn != null && currentTurn != null && currentTurn > expectedTurn) {
+            throw StateError('Stale action: Turn has already progressed from $expectedTurn to $currentTurn');
+          }
+
+          await action.execute().timeout(actionTimeout);
+        } catch (e, st) {
+          debugPrint('[MultiplayerActionQueue] Error executing ${action.actionType}: $e');
+          action.completeError(e, st);
         }
       }
-
-      try {
-        await action.execute();
-      } catch (e, st) {
-        debugPrint('[MultiplayerActionQueue] Error executing ${action.actionType}: $e');
-        action.completeError(e, st);
-      }
+    } finally {
+      _isProcessing = false;
     }
-
-    _isProcessing = false;
   }
 
   void clear() {

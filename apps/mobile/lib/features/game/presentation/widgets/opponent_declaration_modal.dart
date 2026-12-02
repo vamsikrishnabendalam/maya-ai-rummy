@@ -530,13 +530,15 @@ class OpponentDeclarationModal extends ConsumerWidget {
                 color: Color(0xFF38BDF8),
               ),
               const SizedBox(width: 6),
-              Text(
-                'YOUR FINAL HAND DECLARATION',
-                style: GoogleFonts.outfit(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w800,
-                  color: const Color(0xFF38BDF8),
-                  letterSpacing: 0.5,
+              Expanded(
+                child: Text(
+                  'YOUR FINAL HAND DECLARATION',
+                  style: GoogleFonts.outfit(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w800,
+                    color: const Color(0xFF38BDF8),
+                    letterSpacing: 0.5,
+                  ),
                 ),
               ),
             ],

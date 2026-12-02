@@ -1,8 +1,10 @@
 import 'dart:convert';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:flutter/foundation.dart';
 import '../../auth/models/multiplayer_user.dart';
 import '../../multiplayer/models/table_models.dart';
+import '../../multiplayer/services/multiplayer_service.dart';
 import '../../progression/models/progression_models.dart';
 import '../../wallet/services/wallet_service.dart';
 import '../../../../core/config/firebase_config.dart';
@@ -252,42 +254,9 @@ class AdminService {
     required String newStatus,
     required String reason,
   }) async {
-    final fs = _firestore;
-    if (fs == null) return;
-    if (reason.trim().isEmpty) throw Exception('An audit reason is required to change user status.');
-
-    final valid = ['ACTIVE', 'SUSPENDED', 'BLOCKED'];
-    if (!valid.contains(newStatus)) {
-      throw Exception('Invalid status: $newStatus. Must be ACTIVE, SUSPENDED, or BLOCKED.');
-    }
-
-    final userRef = fs.collection('users').doc(targetUid);
-    final auditId = 'audit_status_${DateTime.now().millisecondsSinceEpoch}_${targetUid.substring(0, targetUid.length.clamp(0, 5))}';
-    final auditRef = fs.collection('adminAuditLogs').doc(auditId);
-
-    await fs.runTransaction((tx) async {
-      final snap = await tx.get(userRef);
-      if (!snap.exists) throw Exception('User $targetUid not found');
-
-      final oldStatus = snap.data()?['accountStatus'] ?? 'ACTIVE';
-
-      tx.update(userRef, {
-        'accountStatus': newStatus,
-        'updatedAt': FieldValue.serverTimestamp(),
-      });
-
-      tx.set(auditRef, {
-        'auditId': auditId,
-        'adminUid': adminUid,
-        'adminEmail': adminEmail,
-        'targetUid': targetUid,
-        'targetEmail': targetEmail,
-        'action': 'STATUS_CHANGE',
-        'oldStatus': oldStatus,
-        'newStatus': newStatus,
-        'reason': reason,
-        'timestamp': FieldValue.serverTimestamp(),
-      });
+    if (_firestore == null) return;
+    await FirebaseFunctions.instance.httpsCallable('adminSetAccountStatus').call({
+      'targetUid': targetUid, 'newStatus': newStatus, 'reason': reason,
     });
   }
 
@@ -333,6 +302,9 @@ class AdminService {
       }
 
       final gameData = gameDoc.data()!;
+      final recent = (gameData['actionLog'] as List? ?? const [])
+          .whereType<Map>().map((entry) => Map<String, dynamic>.from(entry)).toList();
+      gameData['actionLog'] = await MultiplayerService().loadActionLog(gameId, recent);
 
       // Retrieve all player private hands (safely catch permission or missing subcollection so audit logs & in-progress view never fail)
       final Map<String, dynamic> privateHands = {};
@@ -442,58 +414,9 @@ class AdminService {
     required int xpAmount,
     required String reason,
   }) async {
-    final fs = _firestore;
-    if (fs == null) return;
-    if (xpAmount == 0) throw Exception('XP amount cannot be zero');
-    if (reason.trim().isEmpty) throw Exception('An audit reason is required for XP adjustments.');
-
-    final userRef = fs.collection('users').doc(targetUid);
-    final progressRef = fs.collection('playerProgress').doc(targetUid);
-    final auditId = 'audit_xp_${DateTime.now().millisecondsSinceEpoch}_${targetUid.substring(0, targetUid.length.clamp(0, 5))}';
-    final auditRef = fs.collection('adminAuditLogs').doc(auditId);
-
-    await fs.runTransaction((tx) async {
-      final snap = await tx.get(userRef);
-      if (!snap.exists) throw Exception('User $targetUid not found');
-
-      final currentXP = (snap.data()?['xp'] as num?)?.toInt() ?? 0;
-      final currentLifetimeXP = (snap.data()?['lifetimeXP'] as num?)?.toInt() ?? currentXP;
-
-      final newXP = (currentXP + xpAmount).clamp(0, 9999999);
-      final newLifetimeXP = (currentLifetimeXP + xpAmount).clamp(0, 9999999);
-      final levelInfo = LevelProgression.getLevelInfo(newXP);
-
-      tx.update(userRef, {
-        'xp': newXP,
-        'lifetimeXP': newLifetimeXP,
-        'currentTier': levelInfo.tier,
-        'currentLevel': levelInfo.subLevel,
-        'currentLevelIndex': levelInfo.levelIndex,
-        'updatedAt': FieldValue.serverTimestamp(),
-      });
-
-      tx.set(progressRef, {
-        'uid': targetUid,
-        'xp': newXP,
-        'lifetimeXP': newLifetimeXP,
-        'tier': levelInfo.tier,
-        'subLevel': levelInfo.subLevel,
-        'levelIndex': levelInfo.levelIndex,
-        'updatedAt': FieldValue.serverTimestamp(),
-      }, SetOptions(merge: true));
-
-      tx.set(auditRef, {
-        'auditId': auditId,
-        'adminUid': adminUid,
-        'adminEmail': adminEmail,
-        'targetUid': targetUid,
-        'action': 'XP_GRANT',
-        'amount': xpAmount,
-        'balanceBefore': currentXP,
-        'balanceAfter': newXP,
-        'reason': reason,
-        'timestamp': FieldValue.serverTimestamp(),
-      });
+    if (_firestore == null) return;
+    await FirebaseFunctions.instance.httpsCallable('adminGrantXP').call({
+      'targetUid': targetUid, 'amount': xpAmount, 'reason': reason,
     });
   }
 
@@ -505,62 +428,9 @@ class AdminService {
     required String achievementId,
     required String reason,
   }) async {
-    final fs = _firestore;
-    if (fs == null) return;
-
-    final def = AchievementDefinition.all.firstWhere(
-      (a) => a.id == achievementId,
-      orElse: () => throw Exception('Achievement $achievementId does not exist in definition registry'),
-    );
-
-    final achievRef = fs.collection('users').doc(targetUid).collection('achievements').doc(achievementId);
-    final auditId = 'audit_achiev_${DateTime.now().millisecondsSinceEpoch}_${targetUid.substring(0, targetUid.length.clamp(0, 5))}';
-    final auditRef = fs.collection('adminAuditLogs').doc(auditId);
-
-    await achievRef.set({
-      'achievementId': def.id,
-      'progress': def.target,
-      'target': def.target,
-      'completed': true,
-      'completedAt': FieldValue.serverTimestamp(),
-      'rewardClaimed': true,
-      'grantedByAdmin': adminEmail,
-    });
-
-    if (def.coinReward > 0) {
-      await _walletService.creditCoins(
-        uid: targetUid,
-        amount: def.coinReward,
-        type: 'ADMIN_ACHIEVEMENT_REWARD',
-        reason: 'Admin Granted: ${def.title} ($reason)',
-        referenceId: def.id,
-      );
-    }
-
-    if (def.xpReward > 0) {
-      await grantPlayerXP(
-        adminUid: adminUid,
-        adminEmail: adminEmail,
-        targetUid: targetUid,
-        xpAmount: def.xpReward,
-        reason: 'Achievement Reward: ${def.title}',
-      );
-    }
-
-    await auditRef.set({
-      'auditId': auditId,
-      'adminUid': adminUid,
-      'adminEmail': adminEmail,
-      'targetUid': targetUid,
-      'action': 'ACHIEVEMENT_UNLOCK',
-      'reason': reason,
-      'metadata': {
-        'achievementId': achievementId,
-        'title': def.title,
-        'coinReward': def.coinReward,
-        'xpReward': def.xpReward,
-      },
-      'timestamp': FieldValue.serverTimestamp(),
+    if (_firestore == null) return;
+    await FirebaseFunctions.instance.httpsCallable('adminGrantAchievement').call({
+      'targetUid': targetUid, 'achievementId': achievementId, 'reason': reason,
     });
   }
 

@@ -149,16 +149,20 @@ class BotStrategyEngine {
     double bestExpectedValue = -999999.0;
     DiscardCandidateScore bestCandidate = topCandidates.first;
 
+    final heldIds = handWith14.map((card) => card.toInt()).toSet();
+    final deckCount = handWith14.any((card) => card.deckIndex > 0) ? 2 : 1;
+    final possibleDraws = List.generate(deckCount * 54, Card.fromInt)
+        .where((card) => !heldIds.contains(card.toInt()) && card != openJoker)
+        .toList();
+    if (possibleDraws.isEmpty) return bestCandidate;
+    final draws = List.generate(min(rollouts, 12),
+        (_) => possibleDraws[_rng.nextInt(possibleDraws.length)]);
+
     for (final cand in topCandidates) {
       final rem13 = List<Card>.from(handWith14)..remove(cand.card);
       double rolloutTotal = cand.totalScore;
 
-      final sampleCount = min(rollouts, 12);
-      for (int i = 0; i < sampleCount; i++) {
-        final randomSuit = Suit.values[_rng.nextInt(Suit.values.length)];
-        final randomRank = Rank.values[_rng.nextInt(Rank.values.length)];
-        final testCard = Card(suit: randomSuit, rank: randomRank, deckIndex: 0);
-
+      for (final testCard in draws) {
         final hypo14 = List<Card>.from(rem13)..add(testCard);
         final partition = HandPartitioner.findBestPartition(hypo14, openJoker);
         final deadwood = partition.isValidDeclaration ? 0 : partition.penaltyScore;

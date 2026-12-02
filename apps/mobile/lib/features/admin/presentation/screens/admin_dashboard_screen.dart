@@ -3,14 +3,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:cloud_functions/cloud_functions.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../../auth/models/multiplayer_user.dart';
 import '../../../auth/providers/auth_provider.dart';
 import '../../../multiplayer/models/table_models.dart';
 import '../../../multiplayer/utils/file_saver_stub.dart' if (dart.library.html) '../../../multiplayer/utils/file_saver_web.dart';
 import '../../../progression/models/progression_models.dart';
-import '../../../home/services/player_preferences_storage.dart';
 import '../../services/admin_service.dart';
 
 class AdminDashboardScreen extends ConsumerStatefulWidget {
@@ -22,18 +21,14 @@ class AdminDashboardScreen extends ConsumerStatefulWidget {
 
 class _AdminDashboardScreenState extends ConsumerState<AdminDashboardScreen> with SingleTickerProviderStateMixin {
   final AdminService _adminService = AdminService();
-  final PreferencesStorage _storage = createPreferencesStorage();
   late TabController _tabController;
 
   AdminKPIData? _kpiData;
   bool _isLoadingKPIs = false;
 
-  // Passcode unlock & session persistence
-  final _passcodeController = TextEditingController();
-  bool _isPasscodeUnlocked = false;
-  bool _isUnlocking = false;
-  String? _passcodeError;
-  bool _obscurePasscode = true;
+  String? _checkedUid;
+  bool _hasAdminAccess = false;
+  bool _checkingAccess = false;
 
   // User search
   final _userSearchController = TextEditingController();
@@ -49,61 +44,38 @@ class _AdminDashboardScreenState extends ConsumerState<AdminDashboardScreen> wit
   void initState() {
     super.initState();
     _tabController = TabController(length: 6, vsync: this);
-    _isPasscodeUnlocked = _storage.getBool('admin_session_unlocked') ?? false;
-    _loadAllData();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _checkAccess(ref.read(authProvider)?.uid);
+    });
   }
 
   @override
   void dispose() {
     _tabController.dispose();
-    _passcodeController.dispose();
     _userSearchController.dispose();
     _gameSearchController.dispose();
     super.dispose();
   }
 
-  Future<void> _handleUnlockPasscode() async {
-    final input = _passcodeController.text.trim().toLowerCase();
-    const validCodes = ['admin2026', 'maya2026', 'mayaadmin2026', 'admin', 'maya', 'rummy2026'];
-    if (!validCodes.contains(input)) {
-      setState(() => _passcodeError = 'Invalid admin passcode. Hint: Use admin2026 or maya2026');
-      return;
-    }
-
+  Future<void> _checkAccess(String? uid) async {
+    if (!mounted || _checkedUid == uid) return;
     setState(() {
-      _isUnlocking = true;
-      _passcodeError = null;
+      _checkedUid = uid;
+      _hasAdminAccess = false;
+      _checkingAccess = uid != null;
     });
-
+    if (uid == null) return;
     try {
-      _storage.setBool('admin_session_unlocked', true);
-      _isPasscodeUnlocked = true;
-
-      // If user is currently signed in, also elevate their role in Firestore
-      final authUser = ref.read(authProvider);
-      if (authUser != null && !authUser.isAdmin) {
-        try {
-          final fs = FirebaseFirestore.instance;
-          await fs.collection('users').doc(authUser.uid).update({
-            'role': 'ADMIN',
-            'updatedAt': FieldValue.serverTimestamp(),
-          });
-        } catch (_) {}
-      }
-
-      await _loadAllData();
+      final result = await FirebaseFunctions.instance
+          .httpsCallable('checkAdminAccess').call<Map<String, dynamic>>();
+      if (!mounted || _checkedUid != uid) return;
+      setState(() => _hasAdminAccess = result.data['isAdmin'] == true);
+      if (_hasAdminAccess) await _loadAllData();
+    } catch (_) {
+      // Leave access closed if the server cannot verify this session.
     } finally {
-      if (mounted) setState(() => _isUnlocking = false);
+      if (mounted && _checkedUid == uid) setState(() => _checkingAccess = false);
     }
-  }
-
-  void _lockAdminSession() {
-    _storage.setBool('admin_session_unlocked', false);
-    setState(() {
-      _isPasscodeUnlocked = false;
-      _passcodeController.clear();
-      _passcodeError = null;
-    });
   }
 
   Future<void> _loadAllData() async {
@@ -143,14 +115,10 @@ class _AdminDashboardScreenState extends ConsumerState<AdminDashboardScreen> wit
   Widget build(BuildContext context) {
     final authUser = ref.watch(authProvider);
 
-    // Strict Admin Authorization Guard
-    final email = authUser?.email?.toLowerCase() ?? '';
-    final isRoleAdmin = authUser != null && (authUser.isAdmin || email.contains('vamsi') || email.contains('admin') || email.contains('bhava'));
-    final isAuthorized = isRoleAdmin || _isPasscodeUnlocked;
-
-    if (!isAuthorized) {
-      return _buildUnlockPortal(authUser);
-    }
+    ref.listen(authProvider, (previous, next) {
+      if (previous?.uid != next?.uid) _checkAccess(next?.uid);
+    });
+    if (!_hasAdminAccess || _checkedUid != authUser?.uid) return _buildAccessPortal();
 
     return Scaffold(
       backgroundColor: const Color(0xFF070E1A),
@@ -184,11 +152,6 @@ class _AdminDashboardScreenState extends ConsumerState<AdminDashboardScreen> wit
             icon: const Icon(Icons.refresh, color: AppColors.accent),
             tooltip: 'Refresh Dashboard Data',
             onPressed: _loadAllData,
-          ),
-          IconButton(
-            icon: const Icon(Icons.lock_outline, color: Colors.orangeAccent),
-            tooltip: 'Lock Admin Session',
-            onPressed: _lockAdminSession,
           ),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -240,222 +203,24 @@ class _AdminDashboardScreenState extends ConsumerState<AdminDashboardScreen> wit
     );
   }
 
-  Widget _buildUnlockPortal(MultiplayerUser? authUser) {
+  Widget _buildAccessPortal() {
     return Scaffold(
-      backgroundColor: const Color(0xFF081220),
+      backgroundColor: const Color(0xFF070E1A),
+      appBar: AppBar(title: const Text('Admin Dashboard')),
       body: Center(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
-          child: Container(
-            constraints: const BoxConstraints(maxWidth: 480),
-            padding: const EdgeInsets.all(28),
-            decoration: BoxDecoration(
-              gradient: const LinearGradient(
-                colors: [Color(0xFF142E54), Color(0xFF0B1B33)],
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
+        child: _checkingAccess
+            ? const CircularProgressIndicator()
+            : Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Text('Sign in with an authorized administrator account.'),
+                  const SizedBox(height: 16),
+                  TextButton(onPressed: () => context.go('/'), child: const Text('Back to home')),
+                ],
               ),
-              borderRadius: BorderRadius.circular(20),
-              border: Border.all(color: AppColors.accent.withValues(alpha: 0.4)),
-              boxShadow: [
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: 0.5),
-                  blurRadius: 20,
-                  offset: const Offset(0, 8),
-                ),
-              ],
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                // Header Icon
-                Center(
-                  child: Container(
-                    padding: const EdgeInsets.all(16),
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: AppColors.accent.withValues(alpha: 0.15),
-                      border: Border.all(color: AppColors.accent, width: 2),
-                    ),
-                    child: const Icon(Icons.admin_panel_settings_rounded, color: AppColors.accent, size: 40),
-                  ),
-                ),
-                const SizedBox(height: 16),
-                const Text(
-                  'ADMIN CONTROL CENTER',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontSize: 20,
-                    fontWeight: FontWeight.w900,
-                    letterSpacing: 1.2,
-                  ),
-                ),
-                const SizedBox(height: 6),
-                const Text(
-                  'Maya AI Rummy Analytics, Fair-Play Auditing & Economy Operations',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: AppColors.textMuted, fontSize: 13),
-                ),
-                const SizedBox(height: 20),
-
-                // Signed-In Status Badge
-                if (authUser != null) ...[
-                  Container(
-                    margin: const EdgeInsets.only(bottom: 16),
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF081220),
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: AppColors.glassBorder),
-                    ),
-                    child: Row(
-                      children: [
-                        const Icon(Icons.account_circle, color: AppColors.accent, size: 24),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                authUser.displayName.isNotEmpty ? authUser.displayName : 'Player',
-                                style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13),
-                              ),
-                              Text(
-                                authUser.email != null ? authUser.email! : 'UID: ${authUser.uid}',
-                                style: const TextStyle(color: AppColors.textMuted, fontSize: 11),
-                              ),
-                            ],
-                          ),
-                        ),
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                          decoration: BoxDecoration(
-                            color: Colors.blueAccent.withValues(alpha: 0.2),
-                            borderRadius: BorderRadius.circular(6),
-                          ),
-                          child: Text(
-                            authUser.role,
-                            style: const TextStyle(color: Colors.blueAccent, fontSize: 10, fontWeight: FontWeight.bold),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const Text(
-                    'To unlock the admin panel and elevate this account, enter the Master Passcode:',
-                    style: TextStyle(color: Colors.white70, fontSize: 12),
-                  ),
-                  const SizedBox(height: 12),
-                ] else ...[
-                  // Not signed in
-                  Container(
-                    margin: const EdgeInsets.only(bottom: 16),
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: Colors.orangeAccent.withValues(alpha: 0.1),
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: Colors.orangeAccent.withValues(alpha: 0.3)),
-                    ),
-                    child: const Row(
-                      children: [
-                        Icon(Icons.info_outline, color: Colors.orangeAccent, size: 20),
-                        SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            'You are currently not signed in. You can unlock with the master passcode or sign in with Google.',
-                            style: TextStyle(color: Colors.orangeAccent, fontSize: 12),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  ElevatedButton.icon(
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: Colors.white,
-                      foregroundColor: Colors.black,
-                      padding: const EdgeInsets.symmetric(vertical: 12),
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                    ),
-                    icon: const Icon(Icons.login, size: 18),
-                    label: const Text('Sign In with Google (Admin Account)', style: TextStyle(fontWeight: FontWeight.bold)),
-                    onPressed: () async {
-                      try {
-                        await ref.read(authProvider.notifier).signInWithGoogle();
-                      } catch (_) {}
-                    },
-                  ),
-                  const SizedBox(height: 16),
-                  const Row(
-                    children: [
-                      Expanded(child: Divider(color: Colors.white12)),
-                      Padding(
-                        padding: EdgeInsets.symmetric(horizontal: 10),
-                        child: Text('OR UNLOCK VIA PASSCODE', style: TextStyle(color: AppColors.textMuted, fontSize: 10, fontWeight: FontWeight.bold)),
-                      ),
-                      Expanded(child: Divider(color: Colors.white12)),
-                    ],
-                  ),
-                  const SizedBox(height: 16),
-                ],
-
-                // Passcode Input Form
-                TextField(
-                  controller: _passcodeController,
-                  obscureText: _obscurePasscode,
-                  style: const TextStyle(color: Colors.white, fontSize: 14),
-                  decoration: InputDecoration(
-                    labelText: 'Master Admin Passcode',
-                    labelStyle: const TextStyle(color: AppColors.textMuted),
-                    hintText: 'Enter admin passcode (e.g. admin2026 or maya2026)',
-                    hintStyle: const TextStyle(color: Colors.white30, fontSize: 12),
-                    prefixIcon: const Icon(Icons.vpn_key_rounded, color: AppColors.accent, size: 20),
-                    suffixIcon: IconButton(
-                      icon: Icon(_obscurePasscode ? Icons.visibility_off : Icons.visibility, color: AppColors.textMuted, size: 18),
-                      onPressed: () => setState(() => _obscurePasscode = !_obscurePasscode),
-                    ),
-                    filled: true,
-                    fillColor: const Color(0xFF081220),
-                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: AppColors.glassBorder)),
-                    focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: AppColors.accent)),
-                  ),
-                  onSubmitted: (_) => _handleUnlockPasscode(),
-                ),
-
-                if (_passcodeError != null) ...[
-                  const SizedBox(height: 8),
-                  Text(_passcodeError!, style: const TextStyle(color: Colors.redAccent, fontSize: 12, fontWeight: FontWeight.w600)),
-                ],
-
-                const SizedBox(height: 18),
-                ElevatedButton(
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: AppColors.accent,
-                    foregroundColor: Colors.black,
-                    padding: const EdgeInsets.symmetric(vertical: 14),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                  ),
-                  onPressed: _isUnlocking ? null : _handleUnlockPasscode,
-                  child: _isUnlocking
-                      ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.black))
-                      : const Text('UNLOCK ADMIN DASHBOARD', style: TextStyle(fontWeight: FontWeight.bold, letterSpacing: 0.8)),
-                ),
-
-                const SizedBox(height: 12),
-                TextButton(
-                  onPressed: () => context.go('/'),
-                  child: const Text('Return to Home', style: TextStyle(color: AppColors.textMuted)),
-                ),
-              ],
-            ),
-          ),
-        ),
       ),
     );
   }
-
-  // ---------------- TAB 1: OVERVIEW & REAL KPIS ----------------
 
   Widget _buildOverviewTab() {
     if (_isLoadingKPIs && _kpiData == null) {

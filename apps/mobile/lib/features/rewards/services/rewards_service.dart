@@ -1,6 +1,6 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/foundation.dart';
-import '../../wallet/services/wallet_service.dart';
+import 'package:cloud_functions/cloud_functions.dart';
 import '../../../../core/config/firebase_config.dart';
 
 class DailyRewardTier {
@@ -22,7 +22,6 @@ class RewardsService {
   factory RewardsService() => _instance;
   RewardsService._internal();
 
-  final WalletService _walletService = WalletService();
   FirebaseFirestore? get _firestore =>
       FirebaseConfig.isInitialized ? FirebaseFirestore.instance : null;
 
@@ -53,11 +52,12 @@ class RewardsService {
       final doc = await fs.collection('users').doc(uid).get();
       if (!doc.exists) return false;
       final data = doc.data()!;
-      if (data['isGuest'] == true) return false;
+      if (data['isGuest'] == true || ['BLOCKED', 'SUSPENDED'].contains(data['accountStatus'])) return false;
 
       final lastDate = data['lastRewardDate'] as String?;
       final today = getTodayUtcString();
-      return lastDate != today;
+      final claimed = DateTime.tryParse(lastDate ?? '')?.toUtc().toIso8601String().substring(0, 10);
+      return claimed == null || claimed.compareTo(today) < 0;
     } catch (e) {
       debugPrint('[RewardsService] isEligible error: $e');
       return false;
@@ -66,66 +66,8 @@ class RewardsService {
 
   /// Authoritative claim of today's daily reward
   Future<Map<String, dynamic>> claimDailyReward(String uid) async {
-    final fs = _firestore;
-    if (fs == null) throw Exception('Database not available');
-
-    final userRef = fs.collection('users').doc(uid);
-    final today = getTodayUtcString();
-    final yesterday = getYesterdayUtcString();
-
-    return await fs.runTransaction((transaction) async {
-      final snap = await transaction.get(userRef);
-      if (!snap.exists) throw Exception('User not found');
-
-      final data = snap.data()!;
-      if (data['isGuest'] == true) {
-        throw Exception('Guest accounts are not eligible for daily rewards. Please sign in with Google.');
-      }
-      final status = data['accountStatus'] ?? 'ACTIVE';
-      if (status == 'BLOCKED' || status == 'SUSPENDED') {
-        throw Exception('Account is $status. Rewards cannot be claimed.');
-      }
-
-      final lastDate = data['lastRewardDate'] as String?;
-      if (lastDate == today) {
-        throw Exception('Daily reward already claimed today. Please return tomorrow!');
-      }
-
-      int currentStreak = (data['loginStreak'] as num?)?.toInt() ?? 1;
-      int nextStreak;
-      if (lastDate == yesterday) {
-        nextStreak = (currentStreak >= 7) ? 1 : currentStreak + 1;
-      } else {
-        // Streak broken or first reward
-        nextStreak = 1;
-      }
-
-      final tier = schedule.firstWhere((s) => s.day == nextStreak, orElse: () => schedule.first);
-
-      // 1. Update user document
-      transaction.update(userRef, {
-        'lastRewardDate': today,
-        'loginStreak': nextStreak,
-        'xp': FieldValue.increment(tier.xp),
-        'lifetimeXP': FieldValue.increment(tier.xp),
-        'updatedAt': FieldValue.serverTimestamp(),
-      });
-
-      // 2. Credit coins via WalletService ledger
-      await _walletService.creditCoins(
-        uid: uid,
-        amount: tier.coins,
-        type: 'DAILY_LOGIN_REWARD',
-        reason: 'Day $nextStreak Daily Login Reward',
-        referenceId: 'daily_reward_$today',
-      );
-
-      return {
-        'success': true,
-        'day': nextStreak,
-        'coins': tier.coins,
-        'xp': tier.xp,
-      };
-    });
+    if (_firestore == null) throw StateError('Database not available');
+    final result = await FirebaseFunctions.instance.httpsCallable('claimDailyReward').call<Map<String, dynamic>>();
+    return result.data;
   }
 }

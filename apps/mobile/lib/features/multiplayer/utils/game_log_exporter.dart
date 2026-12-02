@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:game_engine/game_engine.dart';
 import '../models/table_models.dart';
+import '../services/multiplayer_service.dart';
 import 'file_saver_stub.dart' if (dart.library.html) 'file_saver_web.dart';
 
 /// Fair-Play Audit & Game Log Exporter
@@ -11,13 +12,15 @@ class GameLogExporter {
   /// Verify the physical card accounting invariant:
   /// Total = sum(Player Hands) + Closed Deck + Discard Pile + Open Cut Joker == 54 (<=2 players) or 108 (3+ players)
   static Map<String, dynamic> performCardAccountingAudit(MultiplayerGameState game) {
-    final expectedTotalCards = game.playerCount <= 2 ? 54 : 108;
+    final dealtPlayers = game.players.where((player) => player.cardCount > 0).length;
+    final expectedTotalCards = (dealtPlayers == 0 ? game.playerCount : dealtPlayers) <= 2 ? 54 : 108;
     final handsTotal = game.players.fold<int>(0, (sum, p) => sum + p.cardCount);
     final closedDeckCount = game.closedDeckRemaining;
     final discardPileCount = game.openPile.length;
     const openJokerCount = 1;
 
-    final totalAccounted = handsTotal + closedDeckCount + discardPileCount + openJokerCount;
+    final finishCardCount = game.finishCard != null && game.status != 'IN_PROGRESS' ? 1 : 0;
+    final totalAccounted = handsTotal + closedDeckCount + discardPileCount + openJokerCount + finishCardCount;
     final isBalanced = totalAccounted == expectedTotalCards;
 
     return {
@@ -26,6 +29,7 @@ class GameLogExporter {
       'closedDeckRemaining': closedDeckCount,
       'discardPileCount': discardPileCount,
       'openJokerCount': openJokerCount,
+      'finishCardCount': finishCardCount,
       'totalAccountedCards': totalAccounted,
       'isInvariantBalanced': isBalanced,
       'accountingDiscrepancy': expectedTotalCards - totalAccounted,
@@ -145,7 +149,8 @@ class GameLogExporter {
     if (game.status == 'IN_PROGRESS') {
       throw Exception('Fair-Play Protection: Audit logs cannot be exported during active gameplay to prevent card inspection. Available after declaration or round completion.');
     }
-    final jsonContent = generateJson(game);
+    final actions = await MultiplayerService().loadActionLog(game.gameId, game.actionLog);
+    final jsonContent = generateJson(game.copyWith(actionLog: actions));
     final timestamp = DateTime.now().toIso8601String().replaceAll(':', '-').split('.').first;
     final fileName = 'MayaRummy_${game.roomCode.isNotEmpty ? game.roomCode : "ROOM"}_${game.gameId}_$timestamp.json';
 
@@ -169,7 +174,11 @@ class GameLogExporter {
 
   /// Download Fair-Play Game Log as CSV
   static Future<String> downloadGameLogCsv(MultiplayerGameState game) async {
-    final csvContent = generateCsv(game);
+    if (game.status == 'IN_PROGRESS') {
+      throw StateError('Audit logs are available after declaration or round completion.');
+    }
+    final actions = await MultiplayerService().loadActionLog(game.gameId, game.actionLog);
+    final csvContent = generateCsv(game.copyWith(actionLog: actions));
     final timestamp = DateTime.now().toIso8601String().replaceAll(':', '-').split('.').first;
     final fileName = 'MayaRummy_${game.roomCode.isNotEmpty ? game.roomCode : "ROOM"}_${game.gameId}_$timestamp.csv';
 
@@ -182,6 +191,7 @@ class GameLogExporter {
     } catch (e) {
       debugPrint('[GameLogExporter] Browser download error: $e');
     }
+    if (!kIsWeb) await Clipboard.setData(ClipboardData(text: csvContent));
 
     return fileName;
   }

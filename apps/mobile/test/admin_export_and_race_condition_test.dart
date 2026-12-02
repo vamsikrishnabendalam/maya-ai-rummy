@@ -139,6 +139,7 @@ void main() {
         myHand: initialHand,
       );
 
+      service.setMockPrivateHand(game.gameId, 'user_test', initialHand);
       service.setMockGame(game);
       notifier.state = notifier.state.copyWith(
         gameState: game,

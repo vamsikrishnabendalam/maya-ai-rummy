@@ -9,10 +9,10 @@
     "start": "npm run shell",
     "deploy": "firebase deploy --only functions",
     "logs": "firebase functions:log",
-    "test": "node test/rules.test.js"
+    "test": "node --test test/rules.test.js test/multiplayer.test.js"
   },
   "engines": {
-    "node": ">=18"
+    "node": "22"
   },
   "main": "index.js",
   "dependencies": {

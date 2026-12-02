@@ -48,6 +48,100 @@ class HandPartitionResult {
 
 /// Discovers valid combinations, partitions hands, and diagnoses declarations.
 class HandPartitioner {
+  /// Finds an exact declaration after the interactive grouping search misses.
+  static HandPartitionResult findCompletePartition(List<Card> hand, Card? joker) {
+    final quick = findValidPartition(hand, joker);
+    if (quick.isValidDeclaration || hand.length != 13 ||
+        !SequenceValidator.hasPureSequenceInHand(hand)) return quick;
+    final candidates = _exactMelds(hand, joker);
+    final groups = <List<Card>>[];
+    final rejected = <int>{};
+
+    bool cover(int remaining, bool pure, int sequences) {
+      if (remaining == 0) return pure && sequences == 2;
+      final key = (remaining * 2 + (pure ? 1 : 0)) * 3 + sequences;
+      if (rejected.contains(key)) return false;
+      final first = (remaining & -remaining).bitLength - 1;
+      for (final meld in candidates[first]) {
+        if ((remaining & meld.mask) != meld.mask) continue;
+        groups.add(meld.cards);
+        final next = meld.type > 0 && sequences < 2 ? sequences + 1 : sequences;
+        if (cover(remaining ^ meld.mask, pure || meld.type == 2, next)) return true;
+        groups.removeLast();
+      }
+      rejected.add(key);
+      return false;
+    }
+
+    return cover((1 << hand.length) - 1, false, 0)
+        ? evaluateGroups(groups, joker) : quick;
+  }
+
+  /// Scores a dealt hand using all legal meld combinations and both lives.
+  static int calculateOptimalDeadwood(List<Card> hand, Card? joker, {int maxPenalty = 80}) {
+    final total = hand.fold<int>(0, (sum, card) => sum + Scoring.getCardValue(card, joker));
+    if (hand.length > 14 || !SequenceValidator.hasPureSequenceInHand(hand)) {
+      return total.clamp(0, maxPenalty);
+    }
+    final candidates = _exactMelds(hand, joker);
+    var bestPure = 0;
+    for (final startingAt in candidates) {
+      for (final meld in startingAt) {
+        if (meld.type == 2 && meld.points > bestPure) bestPure = meld.points;
+      }
+    }
+    const impossible = -10000;
+    final memo = <int, int>{};
+
+    int saved(int remaining, bool pure, int sequences) {
+      if (remaining == 0) return pure && sequences == 2 ? 0 : impossible;
+      final key = (remaining * 2 + (pure ? 1 : 0)) * 3 + sequences;
+      final cached = memo[key];
+      if (cached != null) return cached;
+      final lowestBit = remaining & -remaining;
+      var best = saved(remaining ^ lowestBit, pure, sequences);
+      for (final meld in candidates[lowestBit.bitLength - 1]) {
+        if ((remaining & meld.mask) != meld.mask) continue;
+        final next = meld.type > 0 && sequences < 2 ? sequences + 1 : sequences;
+        final value = meld.points + saved(remaining ^ meld.mask, pure || meld.type == 2, next);
+        if (value > best) best = value;
+      }
+      return memo[key] = best;
+    }
+
+    final withBothLives = saved((1 << hand.length) - 1, false, 0);
+    return (total - (withBothLives > bestPure ? withBothLives : bestPure)).clamp(0, maxPenalty);
+  }
+
+  static List<List<({int mask, int type, int points, List<Card> cards})>> _exactMelds(
+    List<Card> hand, Card? joker,
+  ) {
+    final candidates = List.generate(hand.length, (_) => <({int mask, int type, int points, List<Card> cards})>[]);
+    for (var mask = 1; mask < 1 << hand.length; mask++) {
+      final lowestBit = mask & -mask;
+      var bits = mask ^ lowestBit;
+      if (bits == 0 || (bits & (bits - 1)) == 0) continue;
+      final cards = [hand[lowestBit.bitLength - 1]];
+      while (bits != 0) {
+        final bit = bits & -bits;
+        cards.add(hand[bit.bitLength - 1]);
+        bits ^= bit;
+      }
+      final sequence = SequenceValidator.validate(cards, joker);
+      final int type;
+      if (sequence.isValid) {
+        type = sequence.type == SequenceType.pure ? 2 : 1;
+      } else if (SetValidator.validate(cards, joker).isValid) {
+        type = 0;
+      } else {
+        continue;
+      }
+      final points = cards.fold<int>(0, (sum, card) => sum + Scoring.getCardValue(card, joker));
+      candidates[lowestBit.bitLength - 1].add((mask: mask, type: type, points: points, cards: cards));
+    }
+    return candidates;
+  }
+
   /// Evaluates an explicit set of groups (as organized by player).
   static HandPartitionResult evaluateGroups(List<List<Card>> groups, Card? openJoker) {
     int totalCards = 0;

@@ -15,6 +15,8 @@ class MultiplayerHubScreen extends ConsumerStatefulWidget {
 class _MultiplayerHubScreenState extends ConsumerState<MultiplayerHubScreen> {
   final _roomCodeController = TextEditingController();
   final _tableNameController = TextEditingController();
+  final _createPasswordController = TextEditingController();
+  final _joinPasswordController = TextEditingController();
   final _firstDropController = TextEditingController(text: '20');
   final _middleDropController = TextEditingController(text: '40');
   final _maxPenaltyController = TextEditingController(text: '80');
@@ -34,6 +36,8 @@ class _MultiplayerHubScreenState extends ConsumerState<MultiplayerHubScreen> {
   void dispose() {
     _roomCodeController.dispose();
     _tableNameController.dispose();
+    _createPasswordController.dispose();
+    _joinPasswordController.dispose();
     _firstDropController.dispose();
     _middleDropController.dispose();
     _maxPenaltyController.dispose();
@@ -84,6 +88,7 @@ class _MultiplayerHubScreenState extends ConsumerState<MultiplayerHubScreen> {
             ? "${user.displayName}'s Table"
             : _tableNameController.text.trim(),
         maxPlayers: _selectedPlayerCount,
+        password: _createPasswordController.text.trim(),
         gameMode: _selectedGameMode,
         jokerMode: _selectedJokerMode,
         turnTimerSeconds: _selectedTurnTimer,
@@ -97,7 +102,7 @@ class _MultiplayerHubScreenState extends ConsumerState<MultiplayerHubScreen> {
         context.push('/lobby/${res['roomCode']}');
       }
     } catch (e) {
-      setState(() => _errorMessage = e.toString().replaceAll('Exception: ', ''));
+      if (mounted) setState(() => _errorMessage = e.toString().replaceAll('Exception: ', ''));
     } finally {
       if (mounted) setState(() => _isLoading = false);
     }
@@ -122,12 +127,15 @@ class _MultiplayerHubScreenState extends ConsumerState<MultiplayerHubScreen> {
     });
 
     try {
-      final res = await ref.read(multiplayerLobbyProvider.notifier).joinTable(roomCode: code);
+      final res = await ref.read(multiplayerLobbyProvider.notifier).joinTable(
+        roomCode: code, password: _joinPasswordController.text.trim(),
+      );
       if (mounted) {
-        context.push('/lobby/${res['roomCode']}');
+        final gameId = res['activeGameId'];
+        context.push(gameId == null ? '/lobby/${res['roomCode']}' : '/table/$gameId');
       }
     } catch (e) {
-      setState(() => _errorMessage = e.toString().replaceAll('Exception: ', ''));
+      if (mounted) setState(() => _errorMessage = e.toString().replaceAll('Exception: ', ''));
     } finally {
       if (mounted) setState(() => _isLoading = false);
     }
@@ -601,6 +609,13 @@ class _MultiplayerHubScreenState extends ConsumerState<MultiplayerHubScreen> {
                         ),
                       ),
                       const SizedBox(height: 14),
+                      TextField(
+                        controller: _createPasswordController,
+                        obscureText: true,
+                        maxLength: 128,
+                        decoration: const InputDecoration(labelText: 'Room password (optional)', counterText: ''),
+                      ),
+                      const SizedBox(height: 14),
                       const Text('Number of Players (2 to 6):', style: TextStyle(color: AppColors.textMuted, fontSize: 13)),
                       const SizedBox(height: 8),
                       Row(
@@ -1030,6 +1045,12 @@ class _MultiplayerHubScreenState extends ConsumerState<MultiplayerHubScreen> {
                           focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: Colors.blueAccent)),
                           contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
                         ),
+                      ),
+                      TextField(
+                        controller: _joinPasswordController,
+                        obscureText: true,
+                        maxLength: 128,
+                        decoration: const InputDecoration(labelText: 'Room password (if required)', counterText: ''),
                       ),
                       const SizedBox(height: 18),
                       SizedBox(

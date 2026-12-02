@@ -39,10 +39,12 @@ class GameEngine {
   }
 
   GameState getPlayerView(GameState state, String playerId) {
-    var playersCopy = state.players.map((p) {
-      if (p.id == playerId) return p;
-      return Player(id: p.id, hand: [], score: p.score, status: p.status);
-    }).toList();
+    final playersCopy = state.players.map((p) => Player(
+      id: p.id,
+      hand: p.id == playerId ? List.of(p.hand) : [],
+      score: p.score,
+      status: p.status,
+    )).toList();
     return state.copyWith(players: playersCopy, closedDeck: []);
   }
 }

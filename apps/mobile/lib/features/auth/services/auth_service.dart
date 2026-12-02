@@ -6,7 +6,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import '../models/multiplayer_user.dart';
 import '../models/avatar_catalog.dart';
-import '../../wallet/models/coin_transaction.dart';
+import 'package:cloud_functions/cloud_functions.dart';
 import '../../../../core/config/firebase_config.dart';
 
 class AuthService {
@@ -17,7 +17,9 @@ class AuthService {
   MultiplayerUser? _currentUser;
   MultiplayerUser? get currentUser => _currentUser;
 
+  StreamSubscription<User?>? _authSub;
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _userDocSub;
+  int _profileGeneration = 0;
 
   final List<void Function(MultiplayerUser?)> _listeners = [];
 
@@ -32,94 +34,89 @@ class AuthService {
 
   void _notify(MultiplayerUser? user) {
     _currentUser = user;
-    for (final l in _listeners) {
+    for (final l in List.of(_listeners)) {
       l(user);
     }
   }
 
-  /// Initialize and listen to Firebase Auth state
+  /// Initialize and listen to Firebase Auth state.
   Future<void> init() async {
-    if (!FirebaseConfig.isInitialized) {
-      final ok = await FirebaseConfig.initialize();
-      if (!ok) {
-        _currentUser = null;
-        return;
-      }
-    }
-
-
-    try {
-      FirebaseAuth.instance.authStateChanges().listen((User? user) async {
-        _userDocSub?.cancel();
-        if (user != null) {
-          await _handleAuthStateUser(user);
-        } else {
-          _notify(null);
+    if (_authSub != null || !await FirebaseConfig.initialize() || _authSub != null) return;
+    _authSub = FirebaseAuth.instance.authStateChanges().listen((user) async {
+      if (user == null) {
+        if (FirebaseAuth.instance.currentUser == null) {
+          await _stopWatchingProfile();
+          if (FirebaseAuth.instance.currentUser == null) _notify(null);
         }
-      });
-    } catch (e) {
-      debugPrint('[AuthService] Auth state listener error: $e');
-    }
+      } else {
+        await _handleAuthStateUser(user);
+      }
+    }, onError: (Object error) {
+      debugPrint('[AuthService] Auth state listener error: $error');
+    });
+  }
+
+  Future<void> _stopWatchingProfile() async {
+    _profileGeneration++;
+    final sub = _userDocSub;
+    _userDocSub = null;
+    await sub?.cancel();
   }
 
   bool _isSettingGuestName = false;
 
-  Future<void> _handleAuthStateUser(User user) async {
-    if (_isSettingGuestName) return;
-    final isAnon = user.isAnonymous;
-    if (isAnon) {
-      final existingName = _currentUser?.displayName;
-      final currentName = (user.displayName != null && user.displayName!.isNotEmpty)
-          ? user.displayName!
-          : ((existingName != null && existingName.isNotEmpty && existingName != 'Guest Player')
-              ? existingName
-              : 'Guest Player');
+  Future<MultiplayerUser?> _handleAuthStateUser(User user) async {
+    if (_isSettingGuestName || FirebaseAuth.instance.currentUser?.uid != user.uid) return null;
+    final cancellation = _stopWatchingProfile();
+    final generation = _profileGeneration;
+    await cancellation;
+    bool isCurrent() => generation == _profileGeneration &&
+        FirebaseAuth.instance.currentUser?.uid == user.uid;
+    if (!isCurrent()) return null;
 
+    if (user.isAnonymous) {
+      final existingName = _currentUser?.uid == user.uid ? _currentUser?.displayName : null;
       final guest = MultiplayerUser(
-        uid: user.uid,
-        displayName: currentName,
-        photoURL: '',
-        email: null,
-        coins: 0,
-        isGuest: true,
-        isProfileComplete: false,
+        uid: user.uid, displayName: user.displayName ?? existingName ?? 'Guest Player',
+        photoURL: user.photoURL ?? '', isGuest: true,
       );
       _notify(guest);
-      return;
+      return guest;
     }
 
-    // Google authenticated user: listen to users/{uid} document
-    final fs = FirebaseFirestore.instance;
-    final docRef = fs.collection('users').doc(user.uid);
+    final docRef = FirebaseFirestore.instance.collection('users').doc(user.uid);
+    final pending = MultiplayerUser(
+      uid: user.uid, displayName: user.displayName ?? 'Player', name: user.displayName ?? '',
+      photoURL: user.photoURL ?? '', email: user.email,
+    );
 
-    _userDocSub = docRef.snapshots().listen((snap) async {
-      if (snap.exists && snap.data() != null) {
-        final data = snap.data()!;
-        final mUser = MultiplayerUser.fromJson(data);
-        _notify(mUser);
-      } else {
-        // New user who hasn't completed profile yet
-        final pendingUser = MultiplayerUser(
-          uid: user.uid,
-          displayName: user.displayName ?? 'Player',
-          name: user.displayName ?? '',
-          photoURL: user.photoURL ?? '',
-          email: user.email,
-          coins: 0,
-          isProfileComplete: false,
-          isGuest: false,
-        );
-        _notify(pendingUser);
-      }
+    MultiplayerUser fromSnapshot(DocumentSnapshot<Map<String, dynamic>> snapshot) {
+      final data = snapshot.data();
+      return data == null ? pending : MultiplayerUser.fromJson({...data, 'uid': user.uid});
+    }
+
+    _userDocSub = docRef.snapshots().listen((snapshot) {
+      if (isCurrent()) _notify(fromSnapshot(snapshot));
+    }, onError: (Object error) {
+      debugPrint('[AuthService] Profile subscription error: $error');
     });
 
-    // Touch lastLoginAt if profile complete
     try {
       final doc = await docRef.get();
+      if (!isCurrent()) return _currentUser?.uid == user.uid &&
+          FirebaseAuth.instance.currentUser?.uid == user.uid ? _currentUser : null;
+      final profile = fromSnapshot(doc);
+      if (_currentUser?.uid != user.uid) _notify(profile);
       if (doc.exists) {
-        await docRef.update({'lastLoginAt': FieldValue.serverTimestamp()});
+        unawaited(docRef.update({'lastLoginAt': FieldValue.serverTimestamp()}).catchError((Object _) {}));
       }
-    } catch (_) {}
+      return profile;
+    } catch (_) {
+      if (!isCurrent()) return null;
+      if (_currentUser?.uid == user.uid) return _currentUser;
+      _notify(pending);
+      return pending;
+    }
   }
 
   /// Google Sign-In (Firebase Auth)
@@ -131,8 +128,7 @@ class AuthService {
         googleProvider.setCustomParameters({'prompt': 'select_account'});
         final userCredential = await FirebaseAuth.instance.signInWithPopup(googleProvider);
         if (userCredential.user != null) {
-          await _handleAuthStateUser(userCredential.user!);
-          return _currentUser;
+          return await _handleAuthStateUser(userCredential.user!);
         }
       } else {
         final GoogleSignIn googleSignIn = GoogleSignIn(
@@ -184,90 +180,10 @@ class AuthService {
           debugPrint('[AuthService] Direct signInWithCredential notice: $authErr');
         }
 
-        // Robust Fallback: If Firebase Auth direct credential sign-in wasn't available
-        // (e.g. missing google-services.json / SHA-1 in console), ensure an authenticated
-        // session exists via anonymous sign-in, update profile details, and sync to Firestore.
-        if (firebaseUser == null) {
-          if (FirebaseAuth.instance.currentUser == null) {
-            try {
-              final anon = await FirebaseAuth.instance.signInAnonymously();
-              firebaseUser = anon.user;
-            } catch (anonErr) {
-              debugPrint('[AuthService] Anonymous fallback notice: $anonErr');
-            }
-          } else {
-            firebaseUser = FirebaseAuth.instance.currentUser;
-          }
-        }
+        if (firebaseUser != null) return await _handleAuthStateUser(firebaseUser);
 
-        final uid = firebaseUser?.uid ?? 'google_${googleUser.id}';
-        final displayName = (googleUser.displayName != null && googleUser.displayName!.trim().isNotEmpty)
-            ? googleUser.displayName!.trim()
-            : 'Google Player';
-        final email = googleUser.email;
-        final photoURL = googleUser.photoUrl ?? '';
-
-        // Update Firebase Auth user profile if available
-        if (firebaseUser != null) {
-          try {
-            await firebaseUser.updateDisplayName(displayName);
-            if (photoURL.isNotEmpty) await firebaseUser.updatePhotoURL(photoURL);
-            await firebaseUser.reload();
-          } catch (_) {}
-        }
-
-        // Sync Google Profile with Firestore /users/{uid}
-        MultiplayerUser? resolvedUser;
-        if (FirebaseConfig.isInitialized) {
-          try {
-            final docRef = FirebaseFirestore.instance.collection('users').doc(uid);
-            final snap = await docRef.get();
-            if (snap.exists && snap.data() != null) {
-              resolvedUser = MultiplayerUser.fromJson(snap.data()!);
-              if (resolvedUser.isGuest) {
-                resolvedUser = resolvedUser.copyWith(
-                  displayName: displayName,
-                  name: displayName,
-                  email: email,
-                  photoURL: photoURL.isNotEmpty ? photoURL : resolvedUser.photoURL,
-                  isGuest: false,
-                  isProfileComplete: true,
-                );
-                await docRef.set(resolvedUser.toJson(), SetOptions(merge: true));
-              }
-            } else {
-              resolvedUser = MultiplayerUser(
-                uid: uid,
-                displayName: displayName,
-                name: displayName,
-                email: email,
-                photoURL: photoURL,
-                coins: 1000,
-                isGuest: false,
-                isProfileComplete: true,
-                createdAt: DateTime.now(),
-              );
-              await docRef.set(resolvedUser.toJson());
-            }
-          } catch (fsErr) {
-            debugPrint('[AuthService] Firestore sync notice: $fsErr');
-          }
-        }
-
-        resolvedUser ??= MultiplayerUser(
-          uid: uid,
-          displayName: displayName,
-          name: displayName,
-          email: email,
-          photoURL: photoURL,
-          coins: 1000,
-          isGuest: false,
-          isProfileComplete: true,
-          createdAt: DateTime.now(),
-        );
-
-        _notify(resolvedUser);
-        return resolvedUser;
+        // A device OAuth session alone is not a verified Firebase identity.
+        return await signInAsGuest(name: googleUser.displayName);
       }
     } catch (e, st) {
       debugPrint('[AuthService] Google Sign-In exception: $e\n$st');
@@ -283,6 +199,7 @@ class AuthService {
     try {
       if (FirebaseConfig.isInitialized) {
         try {
+          await _stopWatchingProfile();
           User? user = FirebaseAuth.instance.currentUser;
           if (user != null && forceNewSession) {
             await FirebaseAuth.instance.signOut();
@@ -388,146 +305,18 @@ class AuthService {
     }
 
     final fs = FirebaseFirestore.instance;
-    final uid = currentUser.uid;
-    final email = currentUser.email ?? '';
-    final effectivePhotoURL = (photoURL != null && photoURL.isNotEmpty)
-        ? photoURL
-        : ((currentUser.photoURL != null && currentUser.photoURL!.isNotEmpty)
-            ? currentUser.photoURL!
-            : AvatarCatalog.getRandom().id);
-    final userRef = fs.collection('users').doc(uid);
-    final txId = 'tx_init_${uid}_${DateTime.now().millisecondsSinceEpoch}';
-    final txRef = fs.collection('coinTransactions').doc(txId);
-    final statsRef = fs.collection('playerStats').doc(uid);
-    final progressRef = fs.collection('playerProgress').doc(uid);
-
-    final isFirstAdmin = email.contains('vamsi') || email.contains('admin') || email.contains('bhava');
-
-    final newUserData = {
-      'uid': uid,
-      'name': name.trim(),
-      'displayName': name.trim(),
-      'email': email,
-      'dateOfBirth': dateOfBirth.trim(),
-      'country': country.trim(),
-      'photoURL': effectivePhotoURL,
-      'accountStatus': 'ACTIVE',
-      'role': isFirstAdmin ? 'ADMIN' : 'PLAYER',
-      'coins': 5000,
-      'lifetimeCoinsEarned': 5000,
-      'lifetimeCoinsSpent': 0,
-      'gamesPlayed': 0,
-      'gamesWon': 0,
-      'gamesLost': 0,
-      'totalScore': 0,
-      'highestScore': 0,
-      'currentTier': 'BRONZE',
-      'currentLevel': 'Bronze I',
-      'currentLevelIndex': 1,
-      'xp': 0,
-      'lifetimeXP': 0,
-      'loginStreak': 1,
-      'lastRewardDate': null,
-      'isProfileComplete': true,
-      'isGuest': false,
-      'createdAt': FieldValue.serverTimestamp(),
-      'updatedAt': FieldValue.serverTimestamp(),
-      'lastLoginAt': FieldValue.serverTimestamp(),
-    };
-
-    final ledger = CoinTransaction(
-      transactionId: txId,
-      uid: uid,
-      type: 'INITIAL_ACCOUNT_REWARD',
-      amount: 5000,
-      balanceBefore: 0,
-      balanceAfter: 5000,
-      referenceId: 'account_creation',
-      reason: 'NEW_ACCOUNT',
-      createdAt: DateTime.now(),
-      createdBy: 'system',
-    );
-
-    final statsData = {
-      'uid': uid,
-      'gamesPlayed': 0,
-      'gamesWon': 0,
-      'gamesLost': 0,
-      'totalScore': 0,
-      'highestScore': 0,
-      'declarations': 0,
-      'successfulDeclarations': 0,
-      'failedDeclarations': 0,
-      'currentStreak': 0,
-      'bestWinStreak': 0,
-      'totalCoinsEarned': 5000,
-      'totalCoinsSpent': 0,
-      'averageScore': 0.0,
-      'averageDurationSeconds': 0,
-      'createdAt': FieldValue.serverTimestamp(),
-    };
-
-    final progressData = {
-      'uid': uid,
-      'xp': 0,
-      'lifetimeXP': 0,
-      'tier': 'BRONZE',
-      'subLevel': 'Bronze I',
-      'levelIndex': 1,
-      'createdAt': FieldValue.serverTimestamp(),
-    };
-
-    try {
-      return await fs.runTransaction((transaction) async {
-        final existingDoc = await transaction.get(userRef);
-        if (existingDoc.exists && (existingDoc.data()?['isProfileComplete'] == true)) {
-          // Idempotent: already created, do not grant 5,000 coins again!
-          final existingUser = MultiplayerUser.fromJson(existingDoc.data()!);
-          _notify(existingUser);
-          return existingUser;
-        }
-
-        // 1. Create User Document
-        transaction.set(userRef, newUserData);
-
-        // 2. Initial 5,000 Coins Ledger Entry
-        transaction.set(txRef, ledger.toJson());
-
-        // 3. Player Stats Document
-        transaction.set(statsRef, statsData);
-
-        // 4. Player Progress Document
-        transaction.set(progressRef, progressData);
-
-        final created = MultiplayerUser.fromJson(newUserData);
-        _notify(created);
-        return created;
-      });
-    } catch (e) {
-      debugPrint('[AuthService] Transaction failed ($e), falling back to direct batch writes...');
-      try {
-        final existingDoc = await userRef.get();
-        if (existingDoc.exists && (existingDoc.data()?['isProfileComplete'] == true)) {
-          final existingUser = MultiplayerUser.fromJson(existingDoc.data()!);
-          _notify(existingUser);
-          return existingUser;
-        }
-
-        final batch = fs.batch();
-        batch.set(userRef, newUserData, SetOptions(merge: true));
-        batch.set(txRef, ledger.toJson());
-        batch.set(statsRef, statsData, SetOptions(merge: true));
-        batch.set(progressRef, progressData, SetOptions(merge: true));
-        await batch.commit();
-
-        final created = MultiplayerUser.fromJson(newUserData);
-        _notify(created);
-        return created;
-      } catch (fallbackError) {
-        debugPrint('[AuthService] Batch write fallback failed: $fallbackError');
-        rethrow;
-      }
+    await FirebaseFunctions.instance.httpsCallable('createUserAccount').call({
+      'name': name, 'dateOfBirth': dateOfBirth, 'country': country,
+      'photoURL': photoURL ?? currentUser.photoURL ?? AvatarCatalog.getRandom().id,
+    });
+    final doc = await fs.collection('users').doc(currentUser.uid).get();
+    final data = doc.data();
+    if (data == null || FirebaseAuth.instance.currentUser?.uid != currentUser.uid) {
+      throw StateError('Your session changed while completing the profile.');
     }
+    final profile = MultiplayerUser.fromJson({...data, 'uid': currentUser.uid});
+    _notify(profile);
+    return profile;
   }
 
   /// Direct profile sign-in fallback (when Google Play Services OAuth is unconfigured)
@@ -536,63 +325,15 @@ class AuthService {
     required String email,
     String? photoURL,
   }) async {
-    final cleanName = name.trim().isNotEmpty ? name.trim() : 'Player';
-    final cleanEmail = email.trim();
-
-    User? firebaseUser = FirebaseAuth.instance.currentUser;
-    if (firebaseUser == null || firebaseUser.isAnonymous) {
-      try {
-        if (firebaseUser == null) {
-          final cred = await FirebaseAuth.instance.signInAnonymously();
-          firebaseUser = cred.user;
-        }
-      } catch (e) {
-        debugPrint('[AuthService] Anonymous sign-in notice: $e');
-      }
+    final guest = await signInAsGuest(name: name);
+    if (photoURL != null && photoURL.isNotEmpty) {
+      await updateAvatar(photoURL);
     }
-
-    final uid = firebaseUser?.uid ?? 'player_${DateTime.now().millisecondsSinceEpoch}';
-    final effectivePhotoURL = (photoURL != null && photoURL.isNotEmpty)
-        ? photoURL
-        : AvatarCatalog.getRandom().id;
-
-    if (firebaseUser != null) {
-      try {
-        await firebaseUser.updateDisplayName(cleanName);
-        if (effectivePhotoURL.isNotEmpty) await firebaseUser.updatePhotoURL(effectivePhotoURL);
-        await firebaseUser.reload();
-      } catch (_) {}
-    }
-
-    final user = MultiplayerUser(
-      uid: uid,
-      displayName: cleanName,
-      name: cleanName,
-      email: cleanEmail.isNotEmpty ? cleanEmail : null,
-      photoURL: effectivePhotoURL,
-      coins: 1000,
-      isGuest: false,
-      isProfileComplete: true,
-      createdAt: DateTime.now(),
-    );
-
-    if (FirebaseConfig.isInitialized) {
-      try {
-        await FirebaseFirestore.instance.collection('users').doc(uid).set(
-          user.toJson(),
-          SetOptions(merge: true),
-        );
-      } catch (e) {
-        debugPrint('[AuthService] Firestore sync notice: $e');
-      }
-    }
-
-    _notify(user);
-    return user;
+    return _currentUser ?? guest;
   }
 
   Future<void> signOut() async {
-    _userDocSub?.cancel();
+    await _stopWatchingProfile();
     try {
       if (FirebaseConfig.isInitialized) {
         await FirebaseAuth.instance.signOut();

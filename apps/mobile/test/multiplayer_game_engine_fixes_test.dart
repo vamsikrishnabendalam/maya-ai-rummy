@@ -159,6 +159,11 @@ void main() {
       service.setMockGame(testGame);
 
       // Discard King of Clubs
+      service.setMockPrivateHand(testGame.gameId, 'user_jaga', [
+        ...List.generate(12, Card.fromInt),
+        deck1KingClubs,
+        deck2KingClubs,
+      ]);
       await service.discardCard(
         gameId: testGame.gameId,
         myUid: 'user_jaga',
@@ -170,6 +175,8 @@ void main() {
       // Open pile must receive the discarded King of Clubs
       expect(updated!.openPile.last.rank, equals(Rank.king));
       expect(updated.openPile.last.suit, equals(Suit.clubs));
+      expect(updated.openPile.last, deck2KingClubs);
+      expect(updated.myHand, contains(deck1KingClubs));
       // Turn must advance to Vamsi
       expect(updated.currentTurnPlayerId, equals('user_vamsi'));
       expect(updated.phase, equals('DRAW_PHASE'));
@@ -251,6 +258,10 @@ void main() {
       service.setMockGame(testGame);
 
       // When P1 discards, next turn MUST skip dropped P2 and eliminated P3, advancing directly to P4!
+      service.setMockPrivateHand(testGame.gameId, 'p1', [
+        ...List.generate(13, (index) => Card.fromInt(index + 5)),
+        Card.fromInt(50),
+      ]);
       await service.discardCard(
         gameId: testGame.gameId,
         myUid: 'p1',
@@ -328,6 +339,41 @@ void main() {
       final updatedGame = service.getMockGame('game_cj_fallback');
       expect(updatedGame!.status, equals('DECLARING'));
       expect(updatedGame.declaringPlayerId, equals('declarer_uid'));
+    });
+
+    test('Best of 2 Deals includes both rounds in the final scores', () async {
+      final service = MultiplayerService();
+      const host = MultiplayerUser(uid: 'two-deals-host', displayName: 'Host');
+      const guest = MultiplayerUser(uid: 'two-deals-guest', displayName: 'Guest');
+      final lobby = await service.createTable(
+        user: host,
+        tableName: 'Two deals',
+        maxPlayers: 2,
+        gameMode: 'Best of 2 Deals',
+      );
+      final tableId = lobby['tableId']!;
+      addTearDown(() => service.cleanupTable(tableId));
+      await service.joinTable(user: guest, roomCode: lobby['roomCode']!);
+      final gameId = await service.startGame(tableId);
+      addTearDown(() => service.cleanupGame(gameId));
+
+      final drawn = await service.drawFromClosed(gameId: gameId, myUid: host.uid);
+      await service.discardCard(gameId: gameId, myUid: host.uid, card: drawn);
+      await service.dropGame(gameId: gameId, myUid: guest.uid);
+      expect(service.getMockGame(gameId)?.status, 'ROUND_OVER');
+      await service.startNextRound(gameId);
+
+      final secondDeal = await service.watchGame(gameId, host.uid).first;
+      expect(secondDeal.currentRound, 2);
+      expect(secondDeal.myHand, hasLength(13));
+      final loser = secondDeal.currentTurnPlayerId;
+      await service.dropGame(gameId: gameId, myUid: loser);
+
+      final completed = service.getMockGame(gameId)!;
+      expect(completed.status, 'COMPLETED');
+      expect(completed.roundHistory, hasLength(2));
+      final guestResult = completed.finalResults.singleWhere((result) => result.uid == guest.uid);
+      expect(guestResult.score, 20 + (loser == guest.uid ? 20 : 0));
     });
 
     test('Lifecycle resource cleanup: cleanupTable and cleanupGame evict stream controllers and state', () {

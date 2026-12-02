@@ -7,6 +7,25 @@ import 'package:maya_ai_rummy_mobile/features/game/providers/game_provider.dart'
 
 void main() {
   group('Finish Slot Drag & Drop and Turn Timer Options', () {
+    test('stale finish actions leave the hand and round unchanged', () async {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      final notifier = container.read(gameTableProvider.notifier);
+      addTearDown(notifier.cancelTurnTimer);
+      await Future<void>.value();
+
+      final beforeDraw = notifier.state;
+      expect(notifier.discardAndDeclareSelectedCard, throwsStateError);
+      expect(notifier.state, same(beforeDraw));
+
+      notifier.drawFromClosedDeck();
+      final afterDraw = notifier.state;
+      const unavailableCard = Card(suit: Suit.hearts, rank: Rank.ace, deckIndex: 99);
+      expect(() => notifier.discardAndDeclareSelectedCard(unavailableCard), throwsStateError);
+      expect(notifier.state, same(afterDraw));
+      expect(notifier.humanPlayer.hand, hasLength(14));
+    });
+
     test('Finish slot can declare directly via explicit finishCard without prior selection', () {
       final container = ProviderContainer();
       addTearDown(container.dispose);

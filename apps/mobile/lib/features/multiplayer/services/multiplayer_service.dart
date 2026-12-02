@@ -3,13 +3,10 @@ import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:cloud_functions/cloud_functions.dart';
-import 'package:firebase_auth/firebase_auth.dart';
 import 'package:game_engine/game_engine.dart';
 import 'multiplayer_action_queue.dart';
 import '../models/table_models.dart';
 import '../../auth/models/multiplayer_user.dart';
-import '../../wallet/services/wallet_service.dart';
-import '../../progression/services/progression_service.dart';
 import '../../../../core/config/firebase_config.dart';
 
 class MultiplayerService {
@@ -17,8 +14,6 @@ class MultiplayerService {
   factory MultiplayerService() => _instance;
   MultiplayerService._internal();
 
-  final WalletService _walletService = WalletService();
-  final ProgressionService _progressionService = ProgressionService();
 
   /// Serialized FIFO action queue for network resilience and deadlock prevention
   final MultiplayerActionQueue actionQueue = MultiplayerActionQueue();
@@ -133,8 +128,61 @@ class MultiplayerService {
   FirebaseFirestore? get _firestore => FirebaseConfig.isInitialized ? FirebaseFirestore.instance : null;
   FirebaseFunctions? get _functions => FirebaseConfig.isInitialized ? FirebaseFunctions.instance : null;
 
+
+  bool get isOnline => _functions != null;
+
+  Future<Map<String, dynamic>> _remote(
+    String name,
+    Map<String, dynamic> data, {
+    bool idempotent = false,
+  }) async {
+    final payload = {
+      ...data,
+      if (idempotent) 'actionId': '${DateTime.now().microsecondsSinceEpoch}_${generateRoomCode(16)}',
+    };
+    final callable = _functions!.httpsCallable(
+      name, options: HttpsCallableOptions(timeout: const Duration(seconds: 8)),
+    );
+    for (var attempt = 0; ; attempt++) {
+      final stopwatch = Stopwatch()..start();
+      try {
+        final reply = await callable.call<Map<String, dynamic>>(payload);
+        final serverTime = reply.data['serverNow'];
+        if (serverTime is int && stopwatch.elapsedMilliseconds < 3000) {
+          updateServerClockOffset(DateTime.fromMillisecondsSinceEpoch(
+            serverTime + stopwatch.elapsedMilliseconds ~/ 2,
+          ));
+        }
+        recordPing(stopwatch.elapsedMilliseconds, offline: false);
+        return reply.data;
+      } on FirebaseFunctionsException catch (error) {
+        if (!{'unavailable', 'deadline-exceeded'}.contains(error.code)) rethrow;
+        setOffline(true);
+        if (!idempotent || attempt == 1) rethrow;
+      }
+    }
+  }
+
+  Future<Map<String, dynamic>> _gameAction(
+    String gameId,
+    String action, {
+    int? expectedRound,
+    int? expectedTurnNumber,
+    Map<String, dynamic> data = const {},
+    bool idempotent = true,
+  }) {
+    return _remote('gameAction', {
+      'gameId': gameId,
+      'action': action,
+      if (expectedRound != null) 'expectedRound': expectedRound,
+      if (expectedTurnNumber != null) 'expectedTurnNumber': expectedTurnNumber,
+      ...data,
+    }, idempotent: idempotent);
+  }
+
   // Local fallback mock state for offline / preview testing
   final Map<String, TableLobby> _mockTables = {};
+  final Map<String, String> _mockTablePasswords = {};
   final Map<String, MultiplayerGameState> _mockGames = {};
   final Map<String, List<Card>> _mockPrivateHands = {}; // key: "gameId_uid"
   final Map<String, StreamController<TableLobby>> _tableControllers = {};
@@ -158,6 +206,17 @@ class MultiplayerService {
     int entryCoins = 0,
     String jokerMode = 'OPEN',
   }) async {
+    if (isOnline) {
+      final result = await _remote('createTable', {
+        'tableName': tableName, 'maxPlayers': maxPlayers, 'password': password,
+        'gameMode': gameMode, 'turnTimerSeconds': turnTimerSeconds,
+        'firstDropPenalty': firstDropPenalty, 'middleDropPenalty': middleDropPenalty,
+        'maxPenalty': maxPenalty, 'entryType': entryType, 'entryCoins': entryCoins,
+        'jokerMode': jokerMode, 'displayName': user.displayName, 'photoURL': user.photoURL,
+      }, idempotent: true);
+      return {'tableId': result['tableId'] as String, 'roomCode': result['roomCode'] as String};
+    }
+
     final isCoin = entryType == 'COIN';
     const creationFee = 50;
     if (isCoin) {
@@ -174,24 +233,6 @@ class MultiplayerService {
 
     final roomCode = generateRoomCode(6);
     final tableId = 'tbl_${DateTime.now().millisecondsSinceEpoch}_$roomCode';
-
-    // Atomically deduct creation fee and entry fee for coin tables
-    if (isCoin) {
-      await _walletService.deductCoins(
-        uid: user.uid,
-        amount: creationFee,
-        type: 'TABLE_CREATION_FEE',
-        reason: 'Creation fee for table #$roomCode',
-        referenceId: tableId,
-      );
-      await _walletService.deductCoins(
-        uid: user.uid,
-        amount: entryCoins,
-        type: 'TABLE_ENTRY_FEE',
-        reason: 'Host entry fee for table #$roomCode',
-        referenceId: tableId,
-      );
-    }
 
     final hostPlayer = TablePlayer(
       uid: user.uid,
@@ -225,15 +266,9 @@ class MultiplayerService {
     );
 
     _mockTables[tableId] = lobby;
+    if (lobby.hasPassword) _mockTablePasswords[tableId] = password!.trim();
     _getOrCreateTableController(tableId).add(lobby);
 
-    if (FirebaseConfig.isInitialized && _firestore != null) {
-      try {
-        await _firestore!.collection('tables').doc(tableId).set(lobby.toJson());
-      } catch (e) {
-        debugPrint('[MultiplayerService] Direct Firestore write notice: $e');
-      }
-    }
 
     return {'tableId': tableId, 'roomCode': roomCode};
   }
@@ -244,154 +279,14 @@ class MultiplayerService {
     required String roomCode,
     String? password,
   }) async {
+    if (isOnline) {
+      return _remote('joinTable', {
+        'roomCode': roomCode, 'password': password,
+        'displayName': user.displayName, 'photoURL': user.photoURL,
+      });
+    }
     final cleanCode = roomCode.toUpperCase().trim();
 
-    if (FirebaseConfig.isInitialized && _functions != null) {
-      try {
-        final callable = _functions!.httpsCallable('joinTable');
-        final result = await callable.call<Map<String, dynamic>>({
-          'roomCode': cleanCode,
-          'password': password,
-          'displayName': user.displayName,
-          'photoURL': user.photoURL,
-        });
-        return {
-          'tableId': result.data['tableId'].toString(),
-          'roomCode': result.data['roomCode'].toString(),
-          'seatIndex': result.data['seatIndex'] as int,
-        };
-      } catch (e) {
-        debugPrint('[MultiplayerService] joinTable Cloud Function notice: $e');
-      }
-    }
-
-    // Direct Firestore transactional join by roomCode
-    if (FirebaseConfig.isInitialized && _firestore != null) {
-      try {
-        final querySnap = await _firestore!
-            .collection('tables')
-            .where('roomCode', isEqualTo: cleanCode)
-            .limit(1)
-            .get();
-        if (querySnap.docs.isNotEmpty) {
-          final docRef = querySnap.docs.first.reference;
-          final result = await _firestore!.runTransaction((tx) async {
-            final snap = await tx.get(docRef);
-            if (!snap.exists || snap.data() == null) {
-              throw Exception('Table $cleanCode not found.');
-            }
-            final found = TableLobby.fromJson(snap.data()!);
-
-            // If player was previously kicked by host from this table, deny re-entry
-            if (found.kickedPlayerUids.contains(user.uid)) {
-              throw Exception('You were removed from this table by the host.');
-            }
-
-            // Check if player is ALREADY seated in this table
-            final existingPlayerIndex = found.players.indexWhere((p) => p.uid == user.uid);
-            if (existingPlayerIndex >= 0) {
-              // Update displayName if changed
-              if (found.players[existingPlayerIndex].displayName != user.displayName) {
-                final updatedPlayers = [...found.players];
-                updatedPlayers[existingPlayerIndex] = updatedPlayers[existingPlayerIndex].copyWith(
-                  displayName: user.displayName,
-                );
-                tx.update(docRef, {
-                  'players': updatedPlayers.map((p) => p.toJson()).toList(),
-                });
-              }
-              return {
-                'tableId': found.tableId,
-                'roomCode': found.roomCode,
-                'seatIndex': found.players[existingPlayerIndex].seatIndex,
-                'activeGameId': found.activeGameId,
-                'status': found.status,
-                'isCoinTable': false,
-                'entryCoins': 0,
-              };
-            }
-
-            if (found.status == 'PLAYING') {
-              throw Exception('Game has already started in room $cleanCode. Spectating or joining mid-game is not permitted.');
-            }
-            if (found.status == 'COMPLETED' || found.status == 'FINISHED' || found.status == 'ABANDONED') {
-              throw Exception('Table $cleanCode has concluded or expired.');
-            }
-            if (found.players.length >= found.maxPlayers) {
-              throw Exception('Table $cleanCode is full (${found.players.length}/${found.maxPlayers} players).');
-            }
-
-            if (found.isCoinTable) {
-              if (user.isGuest) {
-                throw Exception('Guest players cannot join coin tables. Please sign in with Google.');
-              }
-              if (user.coins < found.entryCoins) {
-                throw Exception('Insufficient virtual coins (${user.coins} available, ${found.entryCoins} required).');
-              }
-            }
-
-            // Assign lowest available seat strictly within 0..found.maxPlayers - 1
-            final takenSeats = found.players.map((p) => p.seatIndex).toSet();
-            int seatIndex = 0;
-            while (takenSeats.contains(seatIndex) && seatIndex < found.maxPlayers) {
-              seatIndex++;
-            }
-            if (seatIndex >= found.maxPlayers) {
-              seatIndex = found.players.length;
-            }
-
-            final newPlayer = TablePlayer(
-              uid: user.uid,
-              displayName: user.displayName,
-              photoURL: user.photoURL,
-              seatIndex: seatIndex,
-              isHost: false,
-              connected: true,
-            );
-
-            final updatedPlayers = [...found.players, newPlayer];
-            tx.update(docRef, {
-              'players': updatedPlayers.map((p) => p.toJson()).toList(),
-              'playerCount': updatedPlayers.length,
-              'prizePool': found.prizePool + (found.isCoinTable ? found.entryCoins : 0),
-            });
-
-            return {
-              'tableId': found.tableId,
-              'roomCode': found.roomCode,
-              'seatIndex': seatIndex,
-              'activeGameId': found.activeGameId,
-              'status': found.status,
-              'isCoinTable': found.isCoinTable,
-              'entryCoins': found.entryCoins,
-            };
-          });
-
-          if (result['isCoinTable'] == true && (result['entryCoins'] as int? ?? 0) > 0) {
-            await _walletService.deductCoins(
-              uid: user.uid,
-              amount: result['entryCoins'] as int,
-              type: 'TABLE_ENTRY_FEE',
-              reason: 'Entry fee for table #$cleanCode',
-              referenceId: result['tableId'] as String,
-            );
-          }
-
-          return {
-            'tableId': result['tableId'],
-            'roomCode': result['roomCode'],
-            'seatIndex': result['seatIndex'],
-            'activeGameId': result['activeGameId'],
-            'status': result['status'],
-          };
-        }
-      } catch (e) {
-        debugPrint('[MultiplayerService] joinTable Firestore transaction error: $e');
-        if (e.toString().contains('full') || e.toString().contains('started') || e.toString().contains('not found')) {
-          rethrow;
-        }
-      }
-    }
 
     // Local / Offline fallback lookup
     TableLobby? found;
@@ -431,6 +326,10 @@ class MultiplayerService {
       throw Exception('Table $cleanCode has concluded or expired.');
     }
 
+    if (found.hasPassword && _mockTablePasswords[found.tableId] != password?.trim()) {
+      throw StateError('Incorrect table password.');
+    }
+
     if (found.players.length >= found.maxPlayers) {
       throw Exception('Table $cleanCode is full (${found.players.length}/${found.maxPlayers} players).');
     }
@@ -442,13 +341,6 @@ class MultiplayerService {
       if (user.coins < found.entryCoins) {
         throw Exception('Insufficient virtual coins (${user.coins} available, ${found.entryCoins} required).');
       }
-      await _walletService.deductCoins(
-        uid: user.uid,
-        amount: found.entryCoins,
-        type: 'TABLE_ENTRY_FEE',
-        reason: 'Entry fee for table #$cleanCode',
-        referenceId: found.tableId,
-      );
     }
 
     final takenSeats = found.players.map((p) => p.seatIndex).toSet();
@@ -487,48 +379,16 @@ class MultiplayerService {
 
   /// Leave Table
   Future<void> leaveTable(String tableId, String uid) async {
-    if (FirebaseConfig.isInitialized && _functions != null) {
-      try {
-        final callable = _functions!.httpsCallable('leaveTable');
-        await callable.call({'tableId': tableId});
-        return;
-      } catch (e) {
-        debugPrint('[MultiplayerService] leaveTable Cloud Function notice: $e');
-      }
+    if (isOnline) {
+      await _remote('leaveTable', {'tableId': tableId});
+      return;
     }
 
     final lobby = _mockTables[tableId];
     if (lobby != null) {
-      if (lobby.isCoinTable && lobby.status == 'WAITING') {
-        // Refund leaving player's entry fee
-        try {
-          await _walletService.creditCoins(
-            uid: uid,
-            amount: lobby.entryCoins,
-            type: 'GAME_REFUND',
-            reason: 'Refunded entry fee for leaving table #${lobby.roomCode}',
-            referenceId: tableId,
-          );
-        } catch (e) {
-          debugPrint('[MultiplayerService] leaveTable refund notice: $e');
-        }
-      }
-
       final rem = lobby.players.where((p) => p.uid != uid).toList();
       TableLobby updated;
       if (rem.isEmpty) {
-        if (lobby.isCoinTable && lobby.status == 'WAITING' && lobby.hostUid == uid) {
-          // Refund table creation fee to host as table was cancelled before start
-          try {
-            await _walletService.creditCoins(
-              uid: uid,
-              amount: lobby.creationFee,
-              type: 'GAME_REFUND',
-              reason: 'Refunded table creation fee for cancelled table #${lobby.roomCode}',
-              referenceId: tableId,
-            );
-          } catch (_) {}
-        }
         updated = lobby.copyWith(status: 'ABANDONED', players: [], prizePool: 0);
       } else {
         if (lobby.hostUid == uid) {
@@ -544,11 +404,6 @@ class MultiplayerService {
       _mockTables[tableId] = updated;
       _getOrCreateTableController(tableId).add(updated);
 
-      if (FirebaseConfig.isInitialized && _firestore != null) {
-        try {
-          await _firestore!.collection('tables').doc(tableId).set(updated.toJson());
-        } catch (_) {}
-      }
     }
   }
 
@@ -558,52 +413,8 @@ class MultiplayerService {
     required String hostUid,
     required String targetUid,
   }) async {
-    if (FirebaseConfig.isInitialized && _firestore != null) {
-      try {
-        final tableRef = _firestore!.collection('tables').doc(tableId);
-        await _firestore!.runTransaction((tx) async {
-          final snap = await tx.get(tableRef);
-          if (!snap.exists || snap.data() == null) throw Exception('Table not found');
-          final data = snap.data()!;
-          if (data['hostUid'] != hostUid) throw Exception('Only the table host can remove players.');
-          if (data['status'] != 'WAITING') throw Exception('Cannot remove player: Game is already in progress.');
-
-          final rawPlayers = (data['players'] as List<dynamic>?) ?? [];
-          final players = rawPlayers.map((p) => Map<String, dynamic>.from(p as Map)).toList();
-          final targetIdx = players.indexWhere((p) => p['uid'] == targetUid);
-          if (targetIdx < 0) return;
-
-          final isCoinTable = (data['isCoinTable'] as bool?) ?? false;
-          final entryCoins = (data['entryCoins'] as int?) ?? 0;
-          final currentPrizePool = (data['prizePool'] as int?) ?? 0;
-
-          players.removeAt(targetIdx);
-
-          final rawKicked = (data['kickedPlayerUids'] as List<dynamic>?) ?? [];
-          final kickedUids = rawKicked.map((e) => e.toString()).toSet();
-          kickedUids.add(targetUid);
-
-          tx.update(tableRef, {
-            'players': players,
-            'playerCount': players.length,
-            'prizePool': isCoinTable ? math.max(0, currentPrizePool - entryCoins) : 0,
-            'kickedPlayerUids': kickedUids.toList(),
-          });
-
-          if (isCoinTable && entryCoins > 0) {
-            _walletService.creditCoins(
-              uid: targetUid,
-              amount: entryCoins,
-              type: 'REFUND_ENTRY',
-              reason: 'Refund entry coins (Removed from table by host)',
-              referenceId: tableId,
-            ).catchError((e) => debugPrint('[MultiplayerService] kickPlayer refund error: '));
-          }
-        });
-      } catch (e) {
-        debugPrint('[MultiplayerService] kickPlayerFromTable error: $e');
-        rethrow;
-      }
+    if (isOnline) {
+      await _remote('kickPlayerFromTable', {'tableId': tableId, 'targetUid': targetUid});
       return;
     }
 
@@ -625,27 +436,12 @@ class MultiplayerService {
 
   /// Start Game (Host only) - Authoritative deal of 13 cards per player with full invariants
   Future<String> startGame(String tableId) async {
-    if (FirebaseConfig.isInitialized && _functions != null) {
-      try {
-        final callable = _functions!.httpsCallable('startGame');
-        final result = await callable.call<Map<String, dynamic>>({'tableId': tableId});
-        return result.data['gameId'].toString();
-      } catch (e) {
-        debugPrint('[MultiplayerService] startGame Cloud Function notice: $e');
-      }
+    if (isOnline) {
+      final result = await _remote('startGame', {'tableId': tableId});
+      return result['gameId'] as String;
     }
 
-    // Retrieve authoritative Table Lobby from Firestore or local cache
-    TableLobby? lobby;
-    if (FirebaseConfig.isInitialized && _firestore != null) {
-      try {
-        final doc = await _firestore!.collection('tables').doc(tableId).get();
-        if (doc.exists && doc.data() != null) {
-          lobby = TableLobby.fromJson(doc.data()!);
-        }
-      } catch (_) {}
-    }
-    lobby ??= _mockTables[tableId];
+    var lobby = _mockTables[tableId];
 
     if (lobby == null) {
       throw Exception('Table $tableId not found.');
@@ -814,28 +610,6 @@ class MultiplayerService {
     _getOrCreateTableController(tableId).add(updatedLobby);
     _getOrCreateGameController(gameId).add(mGameState);
 
-    if (FirebaseConfig.isInitialized && _firestore != null) {
-      try {
-        final batch = _firestore!.batch();
-        batch.set(_firestore!.collection('tables').doc(tableId), updatedLobby.toJson());
-        batch.set(_firestore!.collection('games').doc(gameId), mGameState.toJson());
-
-        for (final p in lobby.players) {
-          final hand = playerHands[p.uid] ?? [];
-          batch.set(
-            _firestore!.collection('games').doc(gameId).collection('privateHands').doc(p.uid),
-            {
-              'cards': hand.map((c) => c.toInt()).toList(),
-              'round': 1,
-              'updatedAt': now.toIso8601String(),
-            },
-          );
-        }
-        await batch.commit();
-      } catch (e) {
-        debugPrint('[MultiplayerService] startGame Firestore write notice: $e');
-      }
-    }
 
     return gameId;
   }
@@ -846,6 +620,7 @@ class MultiplayerService {
   Future<Card> drawFromClosed({
     required String gameId,
     required String myUid,
+    int? expectedRound,
     int? expectedTurnNumber,
   }) {
     return actionQueue.enqueue<Card>(
@@ -853,109 +628,11 @@ class MultiplayerService {
       expectedTurnNumber: expectedTurnNumber,
       currentTurnNumberGetter: () => _mockGames[gameId]?.turnNumber ?? (expectedTurnNumber ?? 0),
       task: () async {
-    // 1. Transactional Firestore Draw
-    if (FirebaseConfig.isInitialized && _firestore != null) {
-      try {
-        final gameRef = _firestore!.collection('games').doc(gameId);
-        final handRef = gameRef.collection('privateHands').doc(myUid);
-
-        return await _firestore!.runTransaction((tx) async {
-          final gameSnap = await tx.get(gameRef);
-          if (!gameSnap.exists) throw Exception('Game $gameId not found');
-
-          final gameData = gameSnap.data()!;
-          final currentTurnUid = gameData['currentTurnPlayerId'] as String?;
-          final phase = gameData['phase'] as String?;
-          if (currentTurnUid != myUid) throw Exception('Not your turn to draw');
-          if (phase != 'DRAW_PHASE') throw Exception('Invalid phase for draw: $phase');
-          final currentTurnNum = (gameData['turnNumber'] as int?) ?? 0;
-          if (expectedTurnNumber != null && currentTurnNum != expectedTurnNumber) {
-            throw StateError('Turn expired: expected turn $expectedTurnNumber, current is $currentTurnNum');
-          }
-
-          final rawClosedDeck = (gameData['closedDeck'] as List<dynamic>?)?.map((e) => e as int).toList() ?? [];
-          final rawOpenPile = (gameData['openPile'] as List<dynamic>?)?.map((e) => e as int).toList() ?? [];
-
-          List<int> closedDeck = List<int>.from(rawClosedDeck);
-          List<int> openPile = List<int>.from(rawOpenPile);
-
-          // Read hand
-          final handSnap = await tx.get(handRef);
-          List<dynamic> existingCards = [];
-          if (handSnap.exists && handSnap.data() != null) {
-            existingCards = List<dynamic>.from(handSnap.data()!['cards'] ?? []);
-          }
-          if (existingCards.length >= 14) {
-            throw Exception('Cannot draw: hand already contains 14 cards.');
-          }
-
-          // If closed deck is empty, reshuffle open pile (keeping top card) into closed deck
-          if (closedDeck.isEmpty) {
-            if (openPile.length <= 1) {
-              throw Exception('No cards remaining in closed deck or discard pile to draw.');
-            }
-            final topOpenCard = openPile.removeLast();
-            final candidateDeck = openPile.toSet().toList();
-            candidateDeck.remove(topOpenCard);
-            candidateDeck.removeWhere((c) => existingCards.contains(c));
-            candidateDeck.shuffle();
-            if (candidateDeck.isEmpty) {
-              throw Exception('No cards remaining in closed deck or discard pile to draw.');
-            }
-            closedDeck = candidateDeck;
-            openPile = [topOpenCard];
-          }
-
-          final drawnCardInt = closedDeck.removeLast();
-          final drawnCard = Card.fromInt(drawnCardInt);
-          existingCards.add(drawnCardInt);
-
-          // Update player card counts
-          final rawPlayers = (gameData['players'] as List<dynamic>?) ?? [];
-          final updatedPlayers = rawPlayers.map((pMap) {
-            final p = Map<String, dynamic>.from(pMap as Map);
-            if (p['uid'] == myUid) {
-              p['cardCount'] = existingCards.length;
-            }
-            return p;
-          }).toList();
-
-          // Action log
-          final rawLog = (gameData['actionLog'] as List<dynamic>?) ?? [];
-          final actionLog = rawLog.map((e) => Map<String, dynamic>.from(e as Map)).toList();
-          final playerDisplayName = (updatedPlayers.firstWhere((p) => p['uid'] == myUid, orElse: () => {'displayName': 'Player'}))['displayName'];
-
-          actionLog.add({
-            'seq': actionLog.length + 1,
-            'timestamp': DateTime.now().toIso8601String(),
-            'type': 'DRAW_CLOSED',
-            'playerId': myUid,
-            'description': '$playerDisplayName drew a card from Closed Deck',
-          });
-
-          tx.update(gameRef, {
-            'closedDeck': closedDeck,
-            'closedDeckRemaining': closedDeck.length,
-            'openPile': openPile,
-            'phase': 'DISCARD_PHASE',
-            'cardDrawnFromOpenThisTurn': null,
-            'players': updatedPlayers,
-            'actionLog': actionLog,
-            'serverUpdatedAt': FieldValue.serverTimestamp(),
-          });
-
-          tx.set(handRef, {'cards': existingCards, 'serverUpdatedAt': FieldValue.serverTimestamp()});
-
-          _mockPrivateHands['${gameId}_$myUid'] = existingCards.map((c) => Card.fromInt(c as int)).toList();
-
-          return drawnCard;
-        });
-      } catch (e) {
-        debugPrint('[MultiplayerService] drawFromClosed Firestore Transaction notice: $e');
-        rethrow;
+      if (isOnline) {
+        final result = await _gameAction(gameId, 'drawFromClosed', expectedRound: expectedRound,
+          expectedTurnNumber: expectedTurnNumber);
+        return Card.fromInt(result['drawnCard'] as int);
       }
-    }
-
     // 2. Local / Offline Simulation
     final game = _mockGames[gameId];
     if (game == null) throw Exception('Game not found');
@@ -1032,6 +709,7 @@ class MultiplayerService {
   Future<Card> drawFromOpen({
     required String gameId,
     required String myUid,
+    int? expectedRound,
     int? expectedTurnNumber,
   }) {
     return actionQueue.enqueue<Card>(
@@ -1039,90 +717,18 @@ class MultiplayerService {
       expectedTurnNumber: expectedTurnNumber,
       currentTurnNumberGetter: () => _mockGames[gameId]?.turnNumber ?? (expectedTurnNumber ?? 0),
       task: () async {
-    // 1. Transactional Firestore Draw
-    if (FirebaseConfig.isInitialized && _firestore != null) {
-      try {
-        final gameRef = _firestore!.collection('games').doc(gameId);
-        final handRef = gameRef.collection('privateHands').doc(myUid);
-
-        return await _firestore!.runTransaction((tx) async {
-          final gameSnap = await tx.get(gameRef);
-          if (!gameSnap.exists) throw Exception('Game not found');
-
-          final gameData = gameSnap.data()!;
-          if (gameData['currentTurnPlayerId'] != myUid) throw Exception('Not your turn to draw');
-          if (gameData['phase'] != 'DRAW_PHASE') throw Exception('Not in draw phase');
-          final currentTurnNum = (gameData['turnNumber'] as int?) ?? 0;
-          if (expectedTurnNumber != null && currentTurnNum != expectedTurnNumber) {
-            throw StateError('Turn expired: expected turn $expectedTurnNumber, current is $currentTurnNum');
-          }
-
-          final rawOpenPile = (gameData['openPile'] as List<dynamic>?)?.map((e) => e as int).toList() ?? [];
-          if (rawOpenPile.isEmpty) throw Exception('Discard pile is empty');
-
-          final openPile = List<int>.from(rawOpenPile);
-          final drawnCardInt = openPile.removeLast();
-          final drawnCard = Card.fromInt(drawnCardInt);
-
-          // Read hand
-          final handSnap = await tx.get(handRef);
-          List<dynamic> existingCards = [];
-          if (handSnap.exists && handSnap.data() != null) {
-            existingCards = List<dynamic>.from(handSnap.data()!['cards'] ?? []);
-          }
-          if (existingCards.length >= 14) {
-            throw Exception('Cannot draw: hand already contains 14 cards.');
-          }
-          existingCards.add(drawnCardInt);
-
-          // Update player card counts
-          final rawPlayers = (gameData['players'] as List<dynamic>?) ?? [];
-          final updatedPlayers = rawPlayers.map((pMap) {
-            final p = Map<String, dynamic>.from(pMap as Map);
-            if (p['uid'] == myUid) {
-              p['cardCount'] = existingCards.length;
-            }
-            return p;
-          }).toList();
-
-          final rawLog = (gameData['actionLog'] as List<dynamic>?) ?? [];
-          final actionLog = rawLog.map((e) => Map<String, dynamic>.from(e as Map)).toList();
-          final playerDisplayName = (updatedPlayers.firstWhere((p) => p['uid'] == myUid, orElse: () => {'displayName': 'Player'}))['displayName'];
-
-          actionLog.add({
-            'seq': actionLog.length + 1,
-            'timestamp': DateTime.now().toIso8601String(),
-            'type': 'DRAW_OPEN',
-            'playerId': myUid,
-            'card': drawnCardInt,
-            'description': '$playerDisplayName drew ${drawnCard.label} from Open Pile',
-          });
-
-          tx.update(gameRef, {
-            'openPile': openPile,
-            'phase': 'DISCARD_PHASE',
-            'cardDrawnFromOpenThisTurn': drawnCardInt,
-            'players': updatedPlayers,
-            'actionLog': actionLog,
-            'serverUpdatedAt': FieldValue.serverTimestamp(),
-          });
-
-          tx.set(handRef, {'cards': existingCards, 'serverUpdatedAt': FieldValue.serverTimestamp()});
-
-          _mockPrivateHands['${gameId}_$myUid'] = existingCards.map((c) => Card.fromInt(c as int)).toList();
-
-          return drawnCard;
-        });
-      } catch (e) {
-        debugPrint('[MultiplayerService] drawFromOpen Firestore Transaction notice: $e');
-        rethrow;
+      if (isOnline) {
+        final result = await _gameAction(gameId, 'drawFromOpen', expectedRound: expectedRound,
+          expectedTurnNumber: expectedTurnNumber);
+        return Card.fromInt(result['drawnCard'] as int);
       }
-    }
-
     // 2. Local / Offline Simulation
     final game = _mockGames[gameId];
     if (game == null || game.openPile.isEmpty) throw Exception('Open pile is empty');
     if (game.currentTurnPlayerId != myUid) throw Exception('Not your turn');
+    if (game.status != 'IN_PROGRESS' || !game.isDrawPhase) {
+      throw Exception('The game must be in an active draw phase.');
+    }
 
     final hand = _mockPrivateHands['${gameId}_$myUid'] ?? [];
     if (hand.length >= 14) {
@@ -1170,6 +776,7 @@ class MultiplayerService {
     required String gameId,
     required String myUid,
     required Card card,
+    int? expectedRound,
     int? expectedTurnNumber,
   }) {
     return actionQueue.enqueue<void>(
@@ -1177,139 +784,18 @@ class MultiplayerService {
       expectedTurnNumber: expectedTurnNumber,
       currentTurnNumberGetter: () => _mockGames[gameId]?.turnNumber ?? (expectedTurnNumber ?? 0),
       task: () async {
-    final existingMock = _mockGames[gameId];
-    if (existingMock != null &&
-        (existingMock.status == 'COMPLETED' ||
-            existingMock.status == 'ROUND_OVER' ||
-            existingMock.status == 'DECLARING')) {
-      throw Exception('Game or round is not active.');
-    }
-
-    // 1. Transactional Firestore Discard
-    if (FirebaseConfig.isInitialized && _firestore != null) {
-      try {
-        final gameRef = _firestore!.collection('games').doc(gameId);
-        final handRef = gameRef.collection('privateHands').doc(myUid);
-
-        await _firestore!.runTransaction((tx) async {
-          final gameSnap = await tx.get(gameRef);
-          if (!gameSnap.exists) throw Exception('Game not found');
-
-          final gameData = gameSnap.data()!;
-          if (gameData['status'] == 'COMPLETED' || gameData['status'] == 'ROUND_OVER' || gameData['status'] == 'DECLARING') {
-            throw Exception('Game or round is not active.');
-          }
-          if (gameData['currentTurnPlayerId'] != myUid) throw Exception('Not your turn to discard');
-          final currentTurnNum = (gameData['turnNumber'] as int?) ?? 0;
-          if (expectedTurnNumber != null && currentTurnNum != expectedTurnNumber) {
-            throw StateError('Turn expired: expected turn $expectedTurnNumber, current is $currentTurnNum');
-          }
-          // Check card in hand
-          final handSnap = await tx.get(handRef);
-          List<dynamic> existingCards = [];
-          if (handSnap.exists && handSnap.data() != null) {
-            existingCards = List<dynamic>.from(handSnap.data()!['cards'] ?? []);
-          }
-
-          if (gameData['phase'] != 'DISCARD_PHASE' && existingCards.length < 14) throw Exception('Not in discard phase');
-
-          // Indian Rummy open draw rule: Cannot discard same card drawn from open pile in this turn
-          final openDrawnInt = gameData['cardDrawnFromOpenThisTurn'] as int?;
-          if (openDrawnInt != null && openDrawnInt == card.toInt()) {
-            throw Exception('Cannot discard the card drawn from the open pile in the same turn');
-          }
-
-
-          final cardInt = card.toInt();
-          int removedCardInt = cardInt;
-          if (existingCards.isNotEmpty) {
-            int removeIndex = existingCards.indexWhere((c) {
-              final val = c is int ? c : (c['intVal'] ?? c['val']);
-              return val == cardInt;
-            });
-            if (removeIndex < 0) {
-              // Fallback for multi-deck shoe: match by rank + suit + isPrintedJoker
-              removeIndex = existingCards.indexWhere((c) {
-                final val = (c is int ? c : (c['intVal'] ?? c['val'])) as int;
-                final cObj = Card.fromInt(val);
-                return cObj.isPrintedJoker == card.isPrintedJoker &&
-                    (cObj.isPrintedJoker || (cObj.suit == card.suit && cObj.rank == card.rank));
-              });
-            }
-
-            if (removeIndex < 0) {
-              throw Exception('Card ${card.label} not found in player hand.');
-            }
-
-            final removedItem = existingCards.removeAt(removeIndex);
-            removedCardInt = (removedItem is int
-                ? removedItem
-                : (removedItem['intVal'] ?? removedItem['val'])) as int;
-          }
-
-          // Append to open pile
-          final openPile = (gameData['openPile'] as List<dynamic>?)?.map((e) => e as int).toList() ?? [];
-          openPile.add(removedCardInt);
-
-          // Advance turn to next active player in sequential circular seat order
-          final rawPlayers = (gameData['players'] as List<dynamic>?) ?? [];
-          final nextPlayerId = resolveNextActiveSeatPlayerFromRaw(rawPlayers, myUid);
-
-          final updatedPlayers = rawPlayers.map((pMap) {
-            final p = Map<String, dynamic>.from(pMap as Map);
-            if (p['uid'] == myUid) {
-              p['cardCount'] = existingCards.length;
-              p['turnsPlayed'] = ((p['turnsPlayed'] as num?)?.toInt() ?? 0) + 1;
-            }
-            return p;
-          }).toList();
-
-          // currentTurnNum already resolved
-          final rawLog = (gameData['actionLog'] as List<dynamic>?) ?? [];
-          final actionLog = rawLog.map((e) => Map<String, dynamic>.from(e as Map)).toList();
-          final playerDisplayName = (updatedPlayers.firstWhere((p) => p['uid'] == myUid, orElse: () => {'displayName': 'Player'}))['displayName'];
-
-          actionLog.add({
-            'seq': actionLog.length + 1,
-            'timestamp': DateTime.now().toIso8601String(),
-            'type': 'DISCARD',
-            'playerId': myUid,
-            'card': removedCardInt,
-            'description': '$playerDisplayName discarded ${card.label}',
-          });
-
-          final turnTimerSec = (gameData['turnTimerSeconds'] as int?) ?? 30;
-          final nextDeadline = turnTimerSec > 0
-              ? syncedServerNow.add(Duration(seconds: turnTimerSec + 5)).toIso8601String()
-              : null;
-          tx.update(gameRef, {
-            'openPile': openPile,
-            'currentTurnPlayerId': nextPlayerId,
-            'turnNumber': currentTurnNum + 1,
-            'phase': 'DRAW_PHASE',
-            'turnDeadline': nextDeadline,
-            'cardDrawnFromOpenThisTurn': null,
-            'players': updatedPlayers,
-            'actionLog': actionLog,
-            'serverUpdatedAt': FieldValue.serverTimestamp(),
-          });
-
-          tx.set(handRef, {'cards': existingCards, 'serverUpdatedAt': FieldValue.serverTimestamp()});
-
-          _mockPrivateHands['${gameId}_$myUid'] = existingCards.map((c) => Card.fromInt(c as int)).toList();
-        });
+      if (isOnline) {
+        await _gameAction(gameId, 'discardCard', expectedRound: expectedRound,
+          expectedTurnNumber: expectedTurnNumber, data: {'card': card.toInt()});
         return;
-      } catch (e) {
-        debugPrint('[MultiplayerService] discardCard Firestore Transaction notice: $e');
-        rethrow;
       }
-    }
-
-    // 2. Local / Offline Simulation
     final game = _mockGames[gameId];
     if (game == null) throw Exception('Game not found');
     if (game.status == 'COMPLETED' || game.status == 'ROUND_OVER' || game.status == 'DECLARING') {
       throw Exception('Game or round is not active.');
+    }
+    if (game.currentTurnPlayerId != myUid || !game.isDiscardPhase) {
+      throw Exception('You can only discard on your own discard turn.');
     }
 
     if (game.cardDrawnFromOpenThisTurn != null && game.cardDrawnFromOpenThisTurn == card) {
@@ -1317,20 +803,11 @@ class MultiplayerService {
     }
 
     final hand = _mockPrivateHands['${gameId}_$myUid'] ?? [];
-    Card removedCard = card;
-    if (hand.isNotEmpty) {
-      int removeIdx = hand.indexWhere((c) => c.toInt() == card.toInt() || c == card);
-      if (removeIdx < 0) {
-        removeIdx = hand.indexWhere((c) =>
-            c.isPrintedJoker == card.isPrintedJoker &&
-            (c.isPrintedJoker || (c.suit == card.suit && c.rank == card.rank)));
-      }
-      if (removeIdx >= 0) {
-        removedCard = hand.removeAt(removeIdx);
-      }
+    if (hand.length != 14 || !hand.remove(card)) {
+      throw Exception('Discard requires a card from your current 14-card hand.');
     }
 
-    final openPile = List<Card>.from(game.openPile)..add(removedCard);
+    final openPile = List<Card>.from(game.openPile)..add(card);
 
     // Advance turn to next active player in clockwise circular seat order
     final nextPlayerId = resolveNextActiveSeatPlayer(game.players, myUid);
@@ -1375,241 +852,13 @@ class MultiplayerService {
   Future<void> dropGame({
     required String gameId,
     required String myUid,
+    int? expectedRound,
+    int? expectedTurnNumber,
   }) async {
-    // 1. Transactional Firestore Drop
-    if (FirebaseConfig.isInitialized && _firestore != null) {
-      try {
-        final gameRef = _firestore!.collection('games').doc(gameId);
-
-        await _firestore!.runTransaction((tx) async {
-          final gameSnap = await tx.get(gameRef);
-          if (!gameSnap.exists) throw Exception('Game not found');
-
-          final gameData = gameSnap.data()!;
-          if (gameData['currentTurnPlayerId'] != myUid) throw Exception('Not your turn to drop');
-          if (gameData['phase'] != 'DRAW_PHASE') throw Exception('Cannot drop after drawing a card. You must discard.');
-
-          final rawPlayers = (gameData['players'] as List<dynamic>?) ?? [];
-          final players = rawPlayers.map((p) => TablePlayer.fromJson(Map<String, dynamic>.from(p as Map))).toList();
-          final pIdx = players.indexWhere((p) => p.uid == myUid);
-          if (pIdx < 0) throw Exception('Player not found in game');
-
-          final turnNum = (gameData['turnNumber'] as int?) ?? 0;
-          final rawLog = (gameData['actionLog'] as List<dynamic>?) ?? [];
-          final actionLog = rawLog.map((e) => Map<String, dynamic>.from(e as Map)).toList();
-
-          // Isolate actionLog entries strictly belonging to current round
-          int roundStartIndex = 0;
-          for (int i = actionLog.length - 1; i >= 0; i--) {
-            final typ = actionLog[i]['type'];
-            if (typ == 'ROUND_STARTED' || typ == 'GAME_STARTED') {
-              roundStartIndex = i;
-              break;
-            }
-          }
-          final currentRoundLog = actionLog.sublist(roundStartIndex);
-          final hasPlayedInRound = currentRoundLog.any((a) =>
-              a['playerId'] == myUid &&
-              (a['type'] == 'DRAW_CLOSED' ||
-               a['type'] == 'DRAW_OPEN' ||
-               a['type'] == 'DISCARD' ||
-               a['type'] == 'TURN_TIMEOUT'));
-
-          final isFirstDrop = (players[pIdx].turnsPlayed == 0) && !hasPlayedInRound;
-          final firstDropPenalty = (gameData['firstDropPenalty'] as int?) ?? 20;
-          final middleDropPenalty = (gameData['middleDropPenalty'] as int?) ?? 40;
-          final penalty = isFirstDrop ? firstDropPenalty : middleDropPenalty;
-
-          final droppedPlayer = players[pIdx].copyWith(status: 'DROPPED', score: penalty);
-          players[pIdx] = droppedPlayer;
-
-          final remainingActive = players.where((p) => p.status == 'ACTIVE').toList();
-          final now = DateTime.now();
-
-          actionLog.add({
-            'seq': actionLog.length + 1,
-            'timestamp': now.toIso8601String(),
-            'type': 'DROP',
-            'playerId': myUid,
-            'description': '${droppedPlayer.displayName} dropped from the round ($penalty pts, ${isFirstDrop ? "First Drop" : "Middle Drop"}).',
-          });
-
-          if (remainingActive.length <= 1) {
-            final winner = remainingActive.isNotEmpty ? remainingActive.first : players.first;
-            final mode = (gameData['gameMode'] as String?) ?? 'Points Rummy';
-            final isPoolGame = mode.contains('Pool') || mode.contains('101') || mode.contains('201') || mode.contains('301');
-            final isDealsGame = mode.contains('Deals');
-            int elimLimit = 201;
-            if (mode.contains('101')) elimLimit = 101;
-            if (mode.contains('201')) elimLimit = 201;
-            if (mode.contains('301')) elimLimit = 301;
-
-            final currentRound = (gameData['currentRound'] as int?) ?? 1;
-            final rawRoundHistory = (gameData['roundHistory'] as List<dynamic>?) ?? [];
-            final roundHistory = List<Map<String, dynamic>>.from(rawRoundHistory);
-
-            // Compute cumulative scores up to this round
-            final cumulativeScoresMap = <String, int>{};
-            for (final p in players) {
-              int prevCum = 0;
-              for (int rIdx = roundHistory.length - 1; rIdx >= 0; rIdx--) {
-                final rData = roundHistory[rIdx];
-                final rResults = (rData['results'] as List<dynamic>?) ?? [];
-                final match = rResults.firstWhere(
-                  (res) => (res is Map) && res['uid'] == p.uid,
-                  orElse: () => null,
-                );
-                if (match != null) {
-                  prevCum = (match['cumulativeScore'] as int?) ?? 0;
-                  break;
-                }
-              }
-              final roundScore = p.uid == winner.uid ? 0 : p.score;
-              cumulativeScoresMap[p.uid] = prevCum + roundScore;
-            }
-
-            // Check if tournament match is complete
-            bool isMatchComplete = false;
-            String? tournamentWinnerId;
-
-            if (!isPoolGame && !isDealsGame) {
-              isMatchComplete = true;
-              tournamentWinnerId = winner.uid;
-            } else if (isDealsGame) {
-              if (currentRound >= 2) {
-                isMatchComplete = true;
-                TablePlayer? bestPlayer;
-                int lowest = 999999;
-                for (final p in players) {
-                  final c = cumulativeScoresMap[p.uid] ?? 999999;
-                  if (c < lowest) {
-                    lowest = c;
-                    bestPlayer = p;
-                  }
-                }
-                tournamentWinnerId = bestPlayer?.uid ?? winner.uid;
-              }
-            } else if (isPoolGame) {
-              final nonEliminated = players.where((p) => (cumulativeScoresMap[p.uid] ?? 0) < elimLimit).toList();
-              if (nonEliminated.length <= 1) {
-                isMatchComplete = true;
-                tournamentWinnerId = nonEliminated.isNotEmpty ? nonEliminated.first.uid : winner.uid;
-              }
-            }
-
-            final thisRoundSummary = {
-              'round': currentRound,
-              'winnerUid': winner.uid,
-              'winnerName': winner.displayName,
-              'results': players.map((p) {
-                final rScore = p.uid == winner.uid ? 0 : p.score;
-                final cScore = cumulativeScoresMap[p.uid] ?? rScore;
-                final isElim = isPoolGame && cScore >= elimLimit;
-                return {
-                  'uid': p.uid,
-                  'displayName': p.displayName,
-                  'roundScore': rScore,
-                  'cumulativeScore': cScore,
-                  'isEliminated': isElim,
-                };
-              }).toList(),
-            };
-            roundHistory.add(thisRoundSummary);
-
-            if (!isMatchComplete) {
-              // Proceed to ROUND_OVER and queue next deal
-              actionLog.add({
-                'seq': actionLog.length + 1,
-                'timestamp': now.toIso8601String(),
-                'type': 'ROUND_CONCLUDED',
-                'description': 'Round $currentRound finished (Opponent Dropped). Cumulative scores updated. Next round dealing automatically in 6s.',
-              });
-
-              final nextRoundStart = now.add(const Duration(seconds: 6));
-              final updatedPlayers = players.map((p) {
-                final cScore = cumulativeScoresMap[p.uid] ?? p.score;
-                final isElim = isPoolGame && cScore >= elimLimit;
-                return p.copyWith(
-                  score: isPoolGame || isDealsGame ? cScore : (p.uid == winner.uid ? 0 : p.score),
-                  status: isElim ? 'ELIMINATED' : 'ACTIVE',
-                );
-              }).toList();
-
-              tx.update(gameRef, {
-                'status': 'ROUND_OVER',
-                'players': updatedPlayers.map((p) => p.toJson()).toList(),
-                'roundHistory': roundHistory,
-                'actionLog': actionLog,
-                'nextRoundStartTime': nextRoundStart.toIso8601String(),
-              });
-
-              final isHost = players.any((p) => p.uid == myUid && p.isHost);
-              if (isHost) {
-                _roundTransitionTimer?.cancel();
-                _roundTransitionTimer = Timer(const Duration(seconds: 6), () {
-                  startNextRound(gameId);
-                });
-              }
-            } else {
-              // Entire Match Completed
-              final finalResults = players.map((p) {
-                final isWin = p.uid == (tournamentWinnerId ?? winner.uid);
-                final cScore = cumulativeScoresMap[p.uid] ?? p.score;
-                return MultiplayerFinalResult(
-                  uid: p.uid,
-                  displayName: p.displayName,
-                  photoURL: p.photoURL,
-                  seatIndex: p.seatIndex,
-                  score: isPoolGame || isDealsGame ? cScore : (isWin ? 0 : p.score),
-                  isWinner: isWin,
-                );
-              }).toList();
-
-              tx.update(gameRef, {
-                'status': 'COMPLETED',
-                'winnerPlayerId': tournamentWinnerId ?? winner.uid,
-                'finalResults': finalResults.map((r) => r.toJson()).toList(),
-                'players': players.map((p) => p.toJson()).toList(),
-                'roundHistory': roundHistory,
-                'actionLog': actionLog,
-                'endedAt': now.toIso8601String(),
-              });
-
-              final tableId = gameData['tableId'] as String? ?? '';
-              if (tableId.isNotEmpty) {
-                tx.update(_firestore!.collection('tables').doc(tableId), {
-                  'status': 'WAITING',
-                  'activeGameId': null,
-                });
-              }
-            }
-          } else {
-            // Advance turn to next active player in clockwise circular seat order
-            final nextPlayerId = resolveNextActiveSeatPlayer(players, myUid);
-            final nextPlayer = players.firstWhere((p) => p.uid == nextPlayerId, orElse: () => players.first);
-
-            final turnTimerSec = (gameData['turnTimerSeconds'] as int?) ?? 30;
-            final nextDeadline = turnTimerSec > 0
-                ? now.add(Duration(seconds: turnTimerSec + 5)).toIso8601String()
-                : null;
-
-            tx.update(gameRef, {
-              'players': players.map((p) => p.toJson()).toList(),
-              'currentTurnPlayerId': nextPlayer.uid,
-              'turnNumber': turnNum + 1,
-              'phase': 'DRAW_PHASE',
-              'turnDeadline': nextDeadline,
-              'cardDrawnFromOpenThisTurn': null,
-              'actionLog': actionLog,
-            });
-          }
-        });
-        return;
-      } catch (e) {
-        debugPrint('[MultiplayerService] dropGame Firestore notice: $e');
-      }
+    if (isOnline) {
+      await _gameAction(gameId, 'dropGame', expectedRound: expectedRound, expectedTurnNumber: expectedTurnNumber);
+      return;
     }
-
     // 2. Local / Offline Simulation
     final game = _mockGames[gameId];
     if (game == null) throw Exception('Game not found');
@@ -1657,10 +906,7 @@ class MultiplayerService {
         for (int rIdx = roundHistory.length - 1; rIdx >= 0; rIdx--) {
           final rData = roundHistory[rIdx];
           final rResults = (rData['results'] as List<dynamic>?) ?? [];
-          final match = rResults.firstWhere(
-            (res) => (res is Map) && res['uid'] == p.uid,
-            orElse: () => null,
-          );
+          final match = rResults.whereType<Map>().where((res) => res['uid'] == p.uid).firstOrNull;
           if (match != null) {
             prevCum = (match['cumulativeScore'] as int?) ?? 0;
             break;
@@ -1807,7 +1053,12 @@ class MultiplayerService {
   Future<void> openClosedJoker({
     required String gameId,
     required String myUid,
+    int? expectedRound,
   }) async {
+    if (isOnline) {
+      await _gameAction(gameId, 'openClosedJoker', expectedRound: expectedRound);
+      return;
+    }
     final game = _mockGames[gameId];
     if (game == null) return;
     if (game.status != 'IN_PROGRESS') return;
@@ -1839,22 +1090,6 @@ class MultiplayerService {
     _mockGames[gameId] = updatedGame;
     _getOrCreateGameController(gameId).add(updatedGame);
 
-    if (FirebaseConfig.isInitialized && _firestore != null) {
-      try {
-        await _firestore!.collection('games').doc(gameId).update({
-          'openedJokerPlayerUids': FieldValue.arrayUnion([myUid]),
-          'actionLog': FieldValue.arrayUnion([{
-            'seq': actionLog.length,
-            'timestamp': now.toIso8601String(),
-            'type': 'CLOSED_JOKER_OPENED',
-            'playerId': myUid,
-            'description': '${player.displayName} unlocked and revealed the Closed Joker ($jokerLabel) with Life! 🃏',
-          }]),
-        });
-      } catch (e) {
-        debugPrint('[MultiplayerService] openClosedJoker Firestore error: $e');
-      }
-    }
   }
 
   /// Declare Game with pure GameEngine meld verification & point calculation
@@ -1863,6 +1098,7 @@ class MultiplayerService {
     required String myUid,
     required Card discardCard,
     required List<List<Card>> groups,
+    int? expectedRound,
     int? expectedTurnNumber,
   }) {
     return actionQueue.enqueue<Map<String, dynamic>>(
@@ -1870,18 +1106,11 @@ class MultiplayerService {
       expectedTurnNumber: expectedTurnNumber,
       currentTurnNumberGetter: () => _mockGames[gameId]?.turnNumber ?? (expectedTurnNumber ?? 0),
       task: () async {
-    MultiplayerGameState? game = _mockGames[gameId];
-    if (FirebaseConfig.isInitialized && _firestore != null) {
-      try {
-        final gameSnap = await _firestore!.collection('games').doc(gameId).get();
-        if (gameSnap.exists && gameSnap.data() != null) {
-          game = MultiplayerGameState.fromJson(gameSnap.data()!);
-          _mockGames[gameId] = game;
-        }
-      } catch (e) {
-        debugPrint('[MultiplayerService] declareGame fetch live game error: $e');
+      if (isOnline) {
+        return _gameAction(gameId, 'declareGame', expectedRound: expectedRound,
+          expectedTurnNumber: expectedTurnNumber, data: {'card': discardCard.toInt(), 'groups': groups.map((group) => group.map((card) => card.toInt()).toList()).toList()});
       }
-    }
+    MultiplayerGameState? game = _mockGames[gameId];
     if (game == null) throw Exception('Game not found');
     if (game.status == 'DECLARING' || game.status == 'COMPLETED') {
       return {'isValid': true, 'message': 'Declaration already processed'};
@@ -1988,16 +1217,6 @@ class MultiplayerService {
       _mockGames[gameId] = updatedGame;
       _getOrCreateGameController(gameId).add(updatedGame);
 
-      if (FirebaseConfig.isInitialized && _firestore != null) {
-        try {
-          await _firestore!.collection('games').doc(gameId).update(updatedGame.toJson());
-          if (updatedGame.status == 'COMPLETED') {
-            await _firestore!.collection('tables').doc(game.tableId).update({'status': 'FINISHED'});
-          }
-        } catch (e) {
-          debugPrint('[MultiplayerService] declareGame Firestore update notice: $e');
-        }
-      }
 
       return {
         'isValid': true,
@@ -2101,23 +1320,6 @@ class MultiplayerService {
         _mockGames[gameId] = finalizedGame;
         _getOrCreateGameController(gameId).add(finalizedGame);
 
-        if (FirebaseConfig.isInitialized && _firestore != null) {
-          try {
-            await _firestore!.collection('games').doc(gameId).update(finalizedGame.toJson());
-            if (finalizedGame.status == 'COMPLETED') {
-              await _firestore!.collection('tables').doc(game.tableId).update({'status': 'FINISHED'});
-            }
-            final handRef = _firestore!.collection('games').doc(gameId).collection('privateHands').doc(myUid);
-            final handSnap = await handRef.get();
-            if (handSnap.exists && handSnap.data() != null) {
-              final rawCards = List<dynamic>.from(handSnap.data()!['cards'] ?? []);
-              rawCards.removeWhere((c) => (c is int ? c : (c as Map)['intVal']) == discardCard.toInt());
-              await handRef.update({'cards': rawCards});
-            }
-          } catch (e) {
-            debugPrint('[MultiplayerService] declareGame invalid show firestore notice: $e');
-          }
-        }
 
         return {
           'isValid': false,
@@ -2166,29 +1368,6 @@ class MultiplayerService {
       _mockGames[gameId] = updatedGame;
       _getOrCreateGameController(gameId).add(updatedGame);
 
-      if (FirebaseConfig.isInitialized && _firestore != null) {
-        try {
-          await _firestore!.collection('games').doc(gameId).update({
-            'players': players.map((p) => p.toJson()).toList(),
-            'openPile': openPile.map((c) => c.toInt()).toList(),
-            'currentTurnPlayerId': nextPlayer.uid,
-            'turnNumber': game.turnNumber + 1,
-            'phase': 'DRAW_PHASE',
-            'turnDeadline': nextDeadline?.toIso8601String(),
-            'cardDrawnFromOpenThisTurn': null,
-            'actionLog': actionLog,
-          });
-          final handRef = _firestore!.collection('games').doc(gameId).collection('privateHands').doc(myUid);
-          final handSnap = await handRef.get();
-          if (handSnap.exists && handSnap.data() != null) {
-            final rawCards = List<dynamic>.from(handSnap.data()!['cards'] ?? []);
-            rawCards.removeWhere((c) => (c is int ? c : (c as Map)['intVal']) == discardCard.toInt());
-            await handRef.update({'cards': rawCards});
-          }
-        } catch (e) {
-          debugPrint('[MultiplayerService] declareGame invalid show firestore update notice: $e');
-        }
-      }
 
       return {
         'isValid': false,
@@ -2203,8 +1382,12 @@ class MultiplayerService {
   Future<Map<String, dynamic>> submitFinalHand({
     required String gameId,
     required String myUid,
+    int? expectedRound,
     required List<List<Card>> groups,
   }) async {
+    if (isOnline) {
+      return _gameAction(gameId, 'submitFinalHand', expectedRound: expectedRound, data: {'groups': groups.map((group) => group.map((card) => card.toInt()).toList()).toList()});
+    }
     final game = _mockGames[gameId];
     if (game == null) throw Exception('Game not found');
     if (game.status != 'DECLARING') throw Exception('Game is not in declaration phase');
@@ -2268,16 +1451,6 @@ class MultiplayerService {
     _mockGames[gameId] = updatedGame;
     _getOrCreateGameController(gameId).add(updatedGame);
 
-    if (FirebaseConfig.isInitialized && _firestore != null) {
-      try {
-        await _firestore!.collection('games').doc(gameId).update(updatedGame.toJson());
-        if (updatedGame.status == 'COMPLETED') {
-          await _firestore!.collection('tables').doc(game.tableId).update({'status': 'FINISHED'});
-        }
-      } catch (e) {
-        debugPrint('[MultiplayerService] submitFinalHand Firestore update notice: $e');
-      }
-    }
 
     return {
       'score': score,
@@ -2287,6 +1460,10 @@ class MultiplayerService {
 
   /// Authoritative server timeout check: if 30s declaration deadline expired, finalize game
   Future<void> checkDeclarationTimeout(String gameId) async {
+    if (isOnline) {
+      await _gameAction(gameId, 'tick', idempotent: false);
+      return;
+    }
     final game = _mockGames[gameId];
     if (game == null || game.status != 'DECLARING') return;
     if (game.declarationDeadline == null || DateTime.now().isBefore(game.declarationDeadline!)) return;
@@ -2295,16 +1472,6 @@ class MultiplayerService {
     _mockGames[gameId] = updatedGame;
     _getOrCreateGameController(gameId).add(updatedGame);
 
-    if (FirebaseConfig.isInitialized && _firestore != null) {
-      try {
-        await _firestore!.collection('games').doc(gameId).update(updatedGame.toJson());
-        if (updatedGame.status == 'COMPLETED') {
-          await _firestore!.collection('tables').doc(game.tableId).update({'status': 'FINISHED'});
-        }
-      } catch (e) {
-        debugPrint('[MultiplayerService] checkDeclarationTimeout Firestore update notice: $e');
-      }
-    }
   }
 
   MultiplayerGameState _finalizeGameResults(MultiplayerGameState game) {
@@ -2324,7 +1491,8 @@ class MultiplayerService {
           if (pHand.isNotEmpty) {
             final hasSeenJoker = game.hasPlayerOpenedJoker(p.uid);
             final effectiveJoker = hasSeenJoker ? game.openJoker : null;
-            score = HandPartitioner.findBestPartition(pHand, effectiveJoker).penaltyScore.clamp(0, 80);
+            score = HandPartitioner.calculateOptimalDeadwood(pHand, effectiveJoker,
+              maxPenalty: game.maxPenalty);
           }
         }
         results.add(MultiplayerFinalResult(
@@ -2498,35 +1666,6 @@ class MultiplayerService {
       'description': 'Tournament completed! Overall winner: ${updatedPlayers.firstWhere((p) => p.uid == tournamentWinnerId, orElse: () => updatedPlayers.first).displayName} 👑',
     });
 
-    // 1. Award virtual coin prize pot if coin table
-    if (tournamentWinnerId != null && game.entryType == 'COIN' && game.prizePool > 0) {
-      _walletService.creditCoins(
-        uid: tournamentWinnerId,
-        amount: game.prizePool,
-        type: 'GAME_WIN_PRIZE',
-        reason: 'Victory Pot: Won Match #${game.roomCode} (${game.prizePool} coins)',
-        referenceId: game.gameId,
-      ).catchError((e) {
-        debugPrint('[MultiplayerService] Error crediting winner pot: $e');
-        return 0;
-      });
-    }
-
-    // 2. Authoritatively record match statistics and progression for all players
-    final durationSeconds = (now.difference(game.startedAt ?? now)).inSeconds;
-    for (final r in updatedFinalResults) {
-      _progressionService.recordCompletedMatch(
-        uid: r.uid,
-        won: r.uid == tournamentWinnerId,
-        score: r.score,
-        madeDeclaration: r.uid == game.declaringPlayerId,
-        matchDurationSeconds: durationSeconds,
-        playerCount: game.playerCount,
-      ).catchError((e) {
-        debugPrint('[MultiplayerService] Error recording progression: $e');
-      });
-    }
-
     return game.copyWith(
       status: 'COMPLETED',
       winnerPlayerId: tournamentWinnerId,
@@ -2539,19 +1678,12 @@ class MultiplayerService {
   }
 
   /// Deals the next round in a multi-round game (Pool 101, Pool 201, Best of 2 Deals)
-  Future<void> startNextRound(String gameId) async {
-    MultiplayerGameState? game = _mockGames[gameId];
-    if (FirebaseConfig.isInitialized && _firestore != null) {
-      try {
-        final doc = await _firestore!.collection('games').doc(gameId).get();
-        if (doc.exists && doc.data() != null) {
-          game = MultiplayerGameState.fromJson(doc.data()!);
-          _mockGames[gameId] = game;
-        }
-      } catch (e) {
-        debugPrint('[MultiplayerService] startNextRound Firestore fetch notice: $e');
-      }
+  Future<void> startNextRound(String gameId, {int? expectedRound}) async {
+    if (isOnline) {
+      await _gameAction(gameId, 'nextRound', expectedRound: expectedRound, idempotent: false);
+      return;
     }
+    MultiplayerGameState? game = _mockGames[gameId];
     if (game == null || game.status != 'ROUND_OVER') return;
     final activeGame = game;
 
@@ -2567,12 +1699,6 @@ class MultiplayerService {
       );
       _mockGames[gameId] = updatedGame;
       _getOrCreateGameController(gameId).add(updatedGame);
-      if (FirebaseConfig.isInitialized && _firestore != null) {
-        try {
-          await _firestore!.collection('games').doc(gameId).update(updatedGame.toJson());
-          await _firestore!.collection('tables').doc(activeGame.tableId).update({'status': 'FINISHED'});
-        } catch (_) {}
-      }
       return;
     }
 
@@ -2667,72 +1793,17 @@ class MultiplayerService {
     _mockGames[gameId] = updatedGame;
     _getOrCreateGameController(gameId).add(updatedGame);
 
-    if (FirebaseConfig.isInitialized && _firestore != null) {
-      try {
-        final batch = _firestore!.batch();
-        final gameRef = _firestore!.collection('games').doc(gameId);
-        final tableRef = _firestore!.collection('tables').doc(activeGame.tableId);
-
-        batch.update(gameRef, updatedGame.toJson());
-        batch.update(tableRef, {
-          'status': 'PLAYING',
-          'activeGameId': gameId,
-        });
-
-        for (final entry in playerHands.entries) {
-          final handRef = gameRef.collection('privateHands').doc(entry.key);
-          batch.set(handRef, {
-            'cards': entry.value.map((c) => c.toInt()).toList(),
-            'round': nextRoundNum,
-            'updatedAt': now.toIso8601String(),
-          });
-        }
-        await batch.commit();
-      } catch (e) {
-        debugPrint('[MultiplayerService] startNextRound Firestore update notice: $e');
-      }
-    }  }
+  }
 
   // --------------- Connection & Turn Timeout Management ---------------
 
   /// Updates player heartbeat timestamp and marks them connected
   Future<void> recordPlayerHeartbeat({required String gameId, required String uid}) async {
-    final start = DateTime.now().millisecondsSinceEpoch;
-    final now = DateTime.now();
-    if (FirebaseConfig.isInitialized && _firestore != null) {
-      try {
-        final gameRef = _firestore!.collection('games').doc(gameId);
-        final snap = await gameRef.get();
-        final elapsed = DateTime.now().millisecondsSinceEpoch - start;
-        recordPing(elapsed, offline: false);
-        if (snap.exists && snap.data() != null) {
-          final rawPlayers = (snap.data()!['players'] as List<dynamic>?) ?? [];
-          bool needsUpdate = false;
-          final updated = rawPlayers.map((pMap) {
-            final p = Map<String, dynamic>.from(pMap as Map);
-            if (p['uid'] == uid) {
-              if (p['connected'] != true || p['disconnectedAt'] != null) {
-                p['connected'] = true;
-                p['disconnectedAt'] = null;
-                needsUpdate = true;
-              }
-              final lastHb = parseDate(p['lastHeartbeat']);
-              if (lastHb == null || now.difference(lastHb).inSeconds >= 10) {
-                p['lastHeartbeat'] = now.toIso8601String();
-                needsUpdate = true;
-              }
-            }
-            return p;
-          }).toList();
-          if (needsUpdate) {
-            await gameRef.update({'players': updated});
-          }
-        }
-      } catch (e) {
-        debugPrint('[MultiplayerService] recordPlayerHeartbeat Firestore notice: $e');
-        setOffline(true);
-      }
+    if (isOnline) {
+      await _gameAction(gameId, 'heartbeat', idempotent: false);
+      return;
     }
+    final now = DateTime.now();
 
     final mock = _mockGames[gameId];
     if (mock != null) {
@@ -2750,27 +1821,11 @@ class MultiplayerService {
 
   /// Explicitly marks a player as disconnected and sets their disconnectedAt timer
   Future<void> markPlayerDisconnected({required String gameId, required String uid}) async {
-    final now = DateTime.now();
-    if (FirebaseConfig.isInitialized && _firestore != null) {
-      try {
-        final gameRef = _firestore!.collection('games').doc(gameId);
-        final snap = await gameRef.get();
-        if (snap.exists && snap.data() != null) {
-          final rawPlayers = (snap.data()!['players'] as List<dynamic>?) ?? [];
-          final updated = rawPlayers.map((pMap) {
-            final p = Map<String, dynamic>.from(pMap as Map);
-            if (p['uid'] == uid) {
-              p['connected'] = false;
-              p['disconnectedAt'] = p['disconnectedAt'] ?? now.toIso8601String();
-            }
-            return p;
-          }).toList();
-          await gameRef.update({'players': updated});
-        }
-      } catch (e) {
-        debugPrint('[MultiplayerService] markPlayerDisconnected Firestore notice: $e');
-      }
+    if (isOnline) {
+      await _gameAction(gameId, 'disconnect', idempotent: false);
+      return;
     }
+    final now = DateTime.now();
 
     final mock = _mockGames[gameId];
     if (mock != null) {
@@ -2788,108 +1843,12 @@ class MultiplayerService {
 
   /// Checks for any player disconnected >= 180 seconds (3 minutes) and eliminates them
   Future<void> checkDisconnections(String gameId) async {
-    final now = DateTime.now();
-
-    if (FirebaseConfig.isInitialized && _firestore != null) {
-      try {
-        final gameRef = _firestore!.collection('games').doc(gameId);
-        await _firestore!.runTransaction((tx) async {
-          final snap = await tx.get(gameRef);
-          if (!snap.exists || snap.data() == null) return;
-          final gameData = snap.data()!;
-          if (gameData['status'] == 'COMPLETED') return;
-
-          final rawPlayers = (gameData['players'] as List<dynamic>?) ?? [];
-          final players = rawPlayers.map((p) => TablePlayer.fromJson(Map<String, dynamic>.from(p as Map))).toList();
-          final rawLog = (gameData['actionLog'] as List<dynamic>?) ?? [];
-          final actionLog = rawLog.map((e) => Map<String, dynamic>.from(e as Map)).toList();
-
-          bool changed = false;
-          String currentTurnUid = gameData['currentTurnPlayerId'] as String? ?? '';
-          bool advanceTurn = false;
-
-          for (int i = 0; i < players.length; i++) {
-            final p = players[i];
-            if (p.status == 'ACTIVE') {
-              if (!p.connected && p.disconnectedAt != null) {
-                final diff = now.difference(p.disconnectedAt!).inSeconds;
-                if (diff >= 180) { // 3 minutes timeout
-                  players[i] = p.copyWith(status: 'ELIMINATED', score: 80);
-                  changed = true;
-                  actionLog.add({
-                    'seq': actionLog.length + 1,
-                    'timestamp': now.toIso8601String(),
-                    'type': 'PLAYER_ELIMINATED',
-                    'playerId': p.uid,
-                    'description': '${p.displayName} eliminated (disconnected > 3 mins). Score: 80.',
-                  });
-
-                  if (currentTurnUid == p.uid) {
-                    advanceTurn = true;
-                  }
-                }
-              }
-            }
-          }
-
-          if (!changed) return;
-
-          final activePlayers = players.where((p) => p.status == 'ACTIVE' || p.status == 'DECLARED').toList();
-
-          // If only 1 player remains, conclude game immediately
-          if (activePlayers.length == 1) {
-            final winner = activePlayers.first;
-            final finalResults = players.map((p) {
-              final isWin = p.uid == winner.uid;
-              return MultiplayerFinalResult(
-                uid: p.uid,
-                displayName: p.displayName,
-                photoURL: p.photoURL,
-                seatIndex: p.seatIndex,
-                score: isWin ? 0 : 80,
-                isWinner: isWin,
-              );
-            }).toList();
-
-            actionLog.add({
-              'seq': actionLog.length + 1,
-              'timestamp': now.toIso8601String(),
-              'type': 'ROUND_CONCLUDED',
-              'description': '${winner.displayName} wins by default as all opponents were eliminated.',
-            });
-
-            tx.update(gameRef, {
-              'status': 'COMPLETED',
-              'winnerPlayerId': winner.uid,
-              'players': players.map((p) => p.toJson()).toList(),
-              'finalResults': finalResults.map((r) => r.toJson()).toList(),
-              'actionLog': actionLog,
-              'endedAt': now.toIso8601String(),
-            });
-            return;
-          }
-
-          final updates = <String, dynamic>{
-            'players': players.map((p) => p.toJson()).toList(),
-            'actionLog': actionLog,
-          };
-
-          if (advanceTurn && activePlayers.isNotEmpty) {
-            final nextPlayer = activePlayers.first;
-            updates['currentTurnPlayerId'] = nextPlayer.uid;
-            updates['turnNumber'] = (gameData['turnNumber'] as int? ?? 0) + 1;
-            updates['phase'] = 'DRAW_PHASE';
-            updates['turnDeadline'] = now.add(const Duration(seconds: 35)).toIso8601String();
-            updates['cardDrawnFromOpenThisTurn'] = null;
-          }
-
-          tx.update(gameRef, updates);
-        });
-      } catch (e) {
-        debugPrint('[MultiplayerService] checkDisconnections Firestore notice: $e');
-      }
+    if (isOnline) {
+      await _gameAction(gameId, 'tick', idempotent: false);
       return;
     }
+    final now = DateTime.now();
+
 
     // Local / Offline Simulation
     final game = _mockGames[gameId];
@@ -2984,214 +1943,12 @@ class MultiplayerService {
     return actionQueue.enqueue<void>(
       actionType: 'TURN_TIMEOUT',
       task: () async {
-    final now = syncedServerNow;
-
-    if (FirebaseConfig.isInitialized && _firestore != null) {
-      try {
-        final gameRef = _firestore!.collection('games').doc(gameId);
-        await _firestore!.runTransaction((tx) async {
-          final snap = await tx.get(gameRef);
-          if (!snap.exists || snap.data() == null) return;
-          final gameData = snap.data()!;
-          if (gameData['status'] != 'IN_PROGRESS') return;
-
-          DateTime? parseDate(dynamic d) {
-            if (d == null) return null;
-            if (d is DateTime) return d;
-            try {
-              if ((d as dynamic).toDate != null) return (d as dynamic).toDate() as DateTime;
-            } catch (_) {}
-            if (d is String) return DateTime.tryParse(d);
-            return null;
-          }
-
-          final deadline = parseDate(gameData['turnDeadline']);
-          if (deadline == null || now.isBefore(deadline.add(const Duration(seconds: 4)))) {
-            return; // Not timed out yet
-          }
-
-          final rawPlayers = (gameData['players'] as List<dynamic>?) ?? [];
-          final players = rawPlayers.map((p) => TablePlayer.fromJson(Map<String, dynamic>.from(p as Map))).toList();
-          final currentTurnUid = gameData['currentTurnPlayerId'] as String? ?? '';
-          final pIdx = players.indexWhere((p) => p.uid == currentTurnUid);
-          if (pIdx < 0) return;
-
-          final rawClosedDeck = (gameData['closedDeck'] as List<dynamic>?)?.map((e) => e as int).toList() ?? [];
-          final rawOpenPile = (gameData['openPile'] as List<dynamic>?)?.map((e) => e as int).toList() ?? [];
-          List<int> closedDeck = List<int>.from(rawClosedDeck);
-          List<int> openPile = List<int>.from(rawOpenPile);
-
-          final phase = gameData['phase'] as String? ?? 'DRAW_PHASE';
-
-          final authUid = FirebaseAuth.instance.currentUser?.uid;
-          final isOwnerOfHand = authUid != null && authUid == currentTurnUid;
-
-          // If in DRAW_PHASE: Pick 1 card from closed deck and drop to open pile
-          if (phase == 'DRAW_PHASE' && closedDeck.isNotEmpty) {
-            final cardInt = closedDeck.removeLast();
-            openPile.add(cardInt);
-          } else if (phase == 'DISCARD_PHASE' && isOwnerOfHand) {
-            // Player already drew a card into private hand; drop the extra card to open pile (only if owner)
-            try {
-              final handRef = gameRef.collection('privateHands').doc(currentTurnUid);
-              final handSnap = await tx.get(handRef);
-              if (handSnap.exists && handSnap.data() != null) {
-                final existingCards = List<dynamic>.from(handSnap.data()!['cards'] ?? []);
-                if (existingCards.length > 13) {
-                  final droppedCardInt = existingCards.removeLast();
-                  if (droppedCardInt is int) {
-                    openPile.add(droppedCardInt);
-                  } else if (droppedCardInt is Map) {
-                    openPile.add((droppedCardInt['val'] ?? droppedCardInt['intVal'] ?? 0) as int);
-                  }
-                  tx.update(handRef, {'cards': existingCards});
-                }
-              }
-            } catch (e) {
-              debugPrint('[MultiplayerService] privateHand discard update note: $e');
-            }
-          }
-
-          final timedOutPlayer = players[pIdx];
-          final currentMisses = timedOutPlayer.misses;
-          final rawLog = (gameData['actionLog'] as List<dynamic>?) ?? [];
-          final actionLog = rawLog.map((e) => Map<String, dynamic>.from(e as Map)).toList();
-
-          if (currentMisses < 2) {
-            // Player used 1 of their 3 chances: auto-discard and pass turn
-            final newMisses = currentMisses + 1;
-            players[pIdx] = timedOutPlayer.copyWith(misses: newMisses, cardCount: 13, turnsPlayed: timedOutPlayer.turnsPlayed + 1);
-
-            // Advance to next active player in clockwise circular seat order
-            final nextPlayerId = resolveNextActiveSeatPlayer(players, currentTurnUid);
-            final nextPlayer = players.firstWhere((p) => p.uid == nextPlayerId, orElse: () => players.first);
-
-            actionLog.add({
-              'seq': actionLog.length + 1,
-              'timestamp': now.toIso8601String(),
-              'type': 'TURN_TIMEOUT',
-              'playerId': currentTurnUid,
-              'description': '${timedOutPlayer.displayName} missed turn ($newMisses/3 chances used). Card auto-discarded. Turn passed to ${nextPlayer.displayName}.',
-            });
-
-            final turnTimerSec = (gameData['turnTimerSeconds'] as int?) ?? 30;
-            final nextDeadline = turnTimerSec > 0
-                ? now.add(Duration(seconds: turnTimerSec + 5)).toIso8601String()
-                : null;
-
-            tx.update(gameRef, {
-              'players': players.map((p) => p.toJson()).toList(),
-              'closedDeck': closedDeck,
-              'closedDeckRemaining': closedDeck.length,
-              'openPile': openPile,
-              'currentTurnPlayerId': nextPlayer.uid,
-              'turnNumber': (gameData['turnNumber'] as int? ?? 0) + 1,
-              'phase': 'DRAW_PHASE',
-              'turnDeadline': nextDeadline,
-              'cardDrawnFromOpenThisTurn': null,
-              'actionLog': actionLog,
-              'serverUpdatedAt': FieldValue.serverTimestamp(),
-            });
-            return;
-          }
-
-          // Player reached 3/3 missed chances: this 3rd timeout eliminates them immediately!
-          final elimScore = timedOutPlayer.score > 0 ? timedOutPlayer.score : 80;
-          players[pIdx] = timedOutPlayer.copyWith(
-            status: 'ELIMINATED',
-            score: elimScore,
-            misses: currentMisses + 1,
-          );
-
-          final remainingActive = players.where((p) => p.status == 'ACTIVE').toList();
-
-          if (remainingActive.length <= 1) {
-            // Only 1 player left: conclude game immediately, remaining player wins!
-            final winner = remainingActive.isNotEmpty ? remainingActive.first : players.first;
-            final finalResults = players.map((p) {
-              final isWin = p.uid == winner.uid;
-              return MultiplayerFinalResult(
-                uid: p.uid,
-                displayName: p.displayName,
-                photoURL: p.photoURL,
-                seatIndex: p.seatIndex,
-                score: isWin ? 0 : (p.score > 0 ? p.score : 80),
-                isWinner: isWin,
-              );
-            }).toList();
-
-            actionLog.add({
-              'seq': actionLog.length + 1,
-              'timestamp': now.toIso8601String(),
-              'type': 'PLAYER_ELIMINATED',
-              'playerId': currentTurnUid,
-              'description': '${timedOutPlayer.displayName} missed turn (exceeded 3 chances) and was eliminated. Score: $elimScore.',
-            });
-
-            actionLog.add({
-              'seq': actionLog.length + 2,
-              'timestamp': now.toIso8601String(),
-              'type': 'GAME_COMPLETED',
-              'description': '${winner.displayName} won the game as the last active player!',
-            });
-
-            tx.update(gameRef, {
-              'players': players.map((p) => p.toJson()).toList(),
-              'closedDeck': closedDeck,
-              'closedDeckRemaining': closedDeck.length,
-              'openPile': openPile,
-              'status': 'COMPLETED',
-              'winnerPlayerId': winner.uid,
-              'finalResults': finalResults.map((r) => r.toJson()).toList(),
-              'endedAt': now.toIso8601String(),
-              'actionLog': actionLog,
-            });
-
-            final tableId = gameData['tableId'] as String? ?? '';
-            if (tableId.isNotEmpty) {
-              tx.update(_firestore!.collection('tables').doc(tableId), {
-                'status': 'WAITING',
-                'activeGameId': null,
-              });
-            }
-            return;
-          }
-
-          // Advance to next active player in clockwise circular seat order
-          final nextPlayerId = resolveNextActiveSeatPlayer(players, currentTurnUid);
-          final nextPlayer = players.firstWhere((p) => p.uid == nextPlayerId, orElse: () => players.first);
-
-          actionLog.add({
-            'seq': actionLog.length + 1,
-            'timestamp': now.toIso8601String(),
-            'type': 'PLAYER_ELIMINATED',
-            'playerId': currentTurnUid,
-            'description': '${timedOutPlayer.displayName} missed turn (exceeded 3 chances) and was eliminated. Turn advanced to ${nextPlayer.displayName}.',
-          });
-
-          final turnTimerSec = (gameData['turnTimerSeconds'] as int?) ?? 30;
-          final nextDeadline = turnTimerSec > 0
-              ? now.add(Duration(seconds: turnTimerSec + 5)).toIso8601String()
-              : null;
-
-          tx.update(gameRef, {
-            'players': players.map((p) => p.toJson()).toList(),
-            'closedDeck': closedDeck,
-            'closedDeckRemaining': closedDeck.length,
-            'openPile': openPile,
-            'currentTurnPlayerId': nextPlayer.uid,
-            'turnNumber': (gameData['turnNumber'] as int? ?? 0) + 1,
-            'phase': 'DRAW_PHASE',
-            'turnDeadline': nextDeadline,
-            'cardDrawnFromOpenThisTurn': null,
-            'actionLog': actionLog,
-          });
-        });
-      } catch (e) {
-        debugPrint('[MultiplayerService] forceAdvanceTurnOnTimeout Firestore notice: $e');
-      }
+    if (isOnline) {
+      await _gameAction(gameId, 'tick', idempotent: false);
       return;
     }
+    final now = syncedServerNow;
+
 
     // Local / Offline Simulation
     final game = _mockGames[gameId];
@@ -3338,83 +2095,12 @@ class MultiplayerService {
 
   /// Allows the table owner/host to conclude the game/tournament at any moment
   Future<void> endGameByHost({required String gameId, required String myUid}) async {
-    final now = DateTime.now();
-
-    if (FirebaseConfig.isInitialized && _firestore != null) {
-      try {
-        final gameRef = _firestore!.collection('games').doc(gameId);
-        await _firestore!.runTransaction((tx) async {
-          final snap = await tx.get(gameRef);
-          if (!snap.exists || snap.data() == null) return;
-          final gameData = snap.data()!;
-          if (gameData['status'] == 'COMPLETED') return;
-
-          final rawPlayers = (gameData['players'] as List<dynamic>?) ?? [];
-          final players = rawPlayers.map((p) => TablePlayer.fromJson(Map<String, dynamic>.from(p as Map))).toList();
-
-          final isHost = players.any((p) => p.uid == myUid && p.isHost);
-          if (!isHost) throw Exception('Only the table host can end the game.');
-
-          // Host ended game before completion: reset all players' scores to 0 and declare no winner
-          final updatedPlayers = players.map((p) => p.copyWith(score: 0)).toList();
-          final finalResults = players.map((p) {
-            return MultiplayerFinalResult(
-              uid: p.uid,
-              displayName: p.displayName,
-              photoURL: p.photoURL,
-              seatIndex: p.seatIndex,
-              score: 0,
-              isWinner: false,
-            );
-          }).toList();
-
-          final rawLog = (gameData['actionLog'] as List<dynamic>?) ?? [];
-          final actionLog = rawLog.map((e) => Map<String, dynamic>.from(e as Map)).toList();
-          actionLog.add({
-            'seq': actionLog.length + 1,
-            'timestamp': now.toIso8601String(),
-            'type': 'HOST_ENDED_GAME',
-            'playerId': myUid,
-            'description': 'The table owner ended the game before completion. Match cancelled with 0 points for everyone.',
-          });
-
-          tx.update(gameRef, {
-            'status': 'COMPLETED',
-            'winnerPlayerId': null,
-            'declaringPlayerId': null,
-            'declaringPlayerName': null,
-            'players': updatedPlayers.map((p) => p.toJson()).toList(),
-            'finalResults': finalResults.map((r) => r.toJson()).toList(),
-            'endedAt': now.toIso8601String(),
-            'actionLog': actionLog,
-          });
-
-          // Also update table status
-          final tableId = gameData['tableId'] as String?;
-          if (tableId != null) {
-            final tableRef = _firestore!.collection('tables').doc(tableId);
-            tx.update(tableRef, {'status': 'WAITING', 'activeGameId': null});
-          }
-
-          if (gameData['entryType'] == 'COIN' && (gameData['entryCoins'] as int? ?? 0) > 0) {
-            final refundCoins = gameData['entryCoins'] as int;
-            for (final p in players) {
-              _walletService.creditCoins(
-                uid: p.uid,
-                amount: refundCoins,
-                type: 'REFUND_ENTRY',
-                reason: 'Refund entry coins (Game cancelled by table owner)',
-                referenceId: gameId,
-              ).catchError((e) => debugPrint('[MultiplayerService] endGameByHost refund error: '));
-            }
-          }
-        });
-      } catch (e) {
-        debugPrint('[MultiplayerService] endGameByHost error: $e');
-        rethrow;
-      }
+    if (isOnline) {
+      await _gameAction(gameId, 'endGameByHost');
       return;
     }
+    final now = DateTime.now();
+
 
     // Local / Offline Simulation
     final game = _mockGames[gameId];
@@ -3464,109 +2150,12 @@ class MultiplayerService {
     required String hostUid,
     required String targetUid,
   }) async {
-    final now = DateTime.now();
-
-    if (FirebaseConfig.isInitialized && _firestore != null) {
-      try {
-        final gameRef = _firestore!.collection('games').doc(gameId);
-        await _firestore!.runTransaction((tx) async {
-          final snap = await tx.get(gameRef);
-          if (!snap.exists || snap.data() == null) return;
-          final gameData = snap.data()!;
-          if (gameData['status'] == 'COMPLETED') return;
-
-          final rawPlayers = (gameData['players'] as List<dynamic>?) ?? [];
-          final players = rawPlayers.map((p) => TablePlayer.fromJson(Map<String, dynamic>.from(p as Map))).toList();
-
-          final isHost = players.any((p) => p.uid == hostUid && p.isHost);
-          if (!isHost) throw Exception('Only the table host can remove players.');
-
-          final targetIdx = players.indexWhere((p) => p.uid == targetUid);
-          if (targetIdx < 0) throw Exception('Player not found in game.');
-          final targetPlayer = players[targetIdx];
-          if (targetPlayer.status == 'ELIMINATED' || targetPlayer.status == 'DROPPED') {
-            throw Exception('Player is already not active.');
-          }
-
-          // Mark player eliminated with 80 penalty points
-          players[targetIdx] = targetPlayer.copyWith(status: 'ELIMINATED', score: 80);
-          final remainingActive = players.where((p) => p.status == 'ACTIVE').toList();
-
-          final rawLog = (gameData['actionLog'] as List<dynamic>?) ?? [];
-          final actionLog = rawLog.map((e) => Map<String, dynamic>.from(e as Map)).toList();
-          actionLog.add({
-            'seq': actionLog.length + 1,
-            'timestamp': now.toIso8601String(),
-            'type': 'HOST_REMOVED_PLAYER',
-            'playerId': hostUid,
-            'description': 'The table host removed ${targetPlayer.displayName} from the game (80 pts penalty).',
-          });
-
-          if (remainingActive.length <= 1) {
-            final winner = remainingActive.isNotEmpty ? remainingActive.first : players.first;
-            final finalResults = players.map((p) {
-              final isWin = p.uid == winner.uid;
-              return MultiplayerFinalResult(
-                uid: p.uid,
-                displayName: p.displayName,
-                photoURL: p.photoURL,
-                seatIndex: p.seatIndex,
-                score: isWin ? 0 : p.score,
-                isWinner: isWin,
-              );
-            }).toList();
-
-            tx.update(gameRef, {
-              'status': 'COMPLETED',
-              'winnerPlayerId': winner.uid,
-              'finalResults': finalResults.map((r) => r.toJson()).toList(),
-              'players': players.map((p) => p.toJson()).toList(),
-              'actionLog': actionLog,
-              'endedAt': now.toIso8601String(),
-            });
-
-            final tableId = gameData['tableId'] as String?;
-            if (tableId != null) {
-              tx.update(_firestore!.collection('tables').doc(tableId), {
-                'status': 'WAITING',
-                'activeGameId': null,
-              });
-            }
-          } else {
-            final currentTurnUid = gameData['currentTurnPlayerId'] as String?;
-            final wasTurn = currentTurnUid == targetUid;
-
-            final updates = <String, dynamic>{
-              'players': players.map((p) => p.toJson()).toList(),
-              'actionLog': actionLog,
-            };
-
-            if (wasTurn) {
-              final nextPlayerId = resolveNextActiveSeatPlayer(players, targetUid);
-              final nextPlayer = players.firstWhere((p) => p.uid == nextPlayerId, orElse: () => players.first);
-
-              final turnNum = (gameData['turnNumber'] as int?) ?? 0;
-              final turnTimerSec = (gameData['turnTimerSeconds'] as int?) ?? 30;
-              final nextDeadline = turnTimerSec > 0
-                  ? now.add(Duration(seconds: turnTimerSec + 5)).toIso8601String()
-                  : null;
-
-              updates['currentTurnPlayerId'] = nextPlayer.uid;
-              updates['turnNumber'] = turnNum + 1;
-              updates['phase'] = 'DRAW_PHASE';
-              updates['turnDeadline'] = nextDeadline;
-              updates['cardDrawnFromOpenThisTurn'] = null;
-            }
-
-            tx.update(gameRef, updates);
-          }
-        });
-      } catch (e) {
-        debugPrint('[MultiplayerService] removePlayerByHost error: $e');
-        rethrow;
-      }
+    if (isOnline) {
+      await _gameAction(gameId, 'removePlayerByHost', data: {'targetUid': targetUid});
       return;
     }
+    final now = DateTime.now();
+
 
     // Local / Offline Simulation
     final game = _mockGames[gameId];
@@ -3654,122 +2243,100 @@ class MultiplayerService {
         throw Exception('Table no longer exists');
       });
     }
-    return _getOrCreateTableController(tableId).stream;
+    return _watchLocal(_getOrCreateTableController(tableId).stream, () => _mockTables[tableId]);
+  }
+
+  Future<List<Map<String, dynamic>>> loadActionLog(
+    String gameId, List<Map<String, dynamic>> recent,
+  ) async {
+    final firestore = _firestore;
+    if (firestore == null) return recent;
+    final snapshot = await firestore.collection('games').doc(gameId)
+        .collection('actions').orderBy('seq').get();
+    if (snapshot.docs.isEmpty) return recent;
+    final bySeq = <int, Map<String, dynamic>>{
+      for (final entry in recent)
+        if (entry['seq'] is int) entry['seq'] as int: entry,
+      for (final doc in snapshot.docs) doc.data()['seq'] as int: doc.data(),
+    };
+    final sorted = bySeq.keys.toList()..sort();
+    return sorted.map((seq) => bySeq[seq]!).toList();
   }
 
   Stream<MultiplayerGameState> watchGame(String gameId, String myUid) {
-    if (FirebaseConfig.isInitialized && _firestore != null) {
-      final gameRef = _firestore!.collection('games').doc(gameId);
-      final privateHandRef = gameRef.collection('privateHands').doc(myUid);
-
-      final controller = StreamController<MultiplayerGameState>.broadcast();
-      DocumentSnapshot<Map<String, dynamic>>? latestGameSnap;
-      DocumentSnapshot<Map<String, dynamic>>? latestHandSnap;
-
-      void emitCombined() {
-        if (latestGameSnap == null || !latestGameSnap!.exists || latestGameSnap!.data() == null) {
-          final mock = _mockGames[gameId];
-          if (mock != null) {
-            final hand = _mockPrivateHands['${gameId}_$myUid'] ?? [];
-            controller.add(mock.copyWith(myHand: hand));
-          }
-          return;
-        }
-
-        final gameData = latestGameSnap!.data()!;
-        final serverTs = gameData['serverUpdatedAt'] ?? gameData['lastHeartbeat'] ?? gameData['updatedAt'];
-        if (serverTs is Timestamp) {
-          updateServerClockOffset(serverTs.toDate());
-        } else if (serverTs is DateTime) {
-          updateServerClockOffset(serverTs);
-        } else if (serverTs is String) {
-          final dt = DateTime.tryParse(serverTs);
-          if (dt != null) updateServerClockOffset(dt);
-        }
-
-        final gameRound = (gameData['currentRound'] as int?) ?? 1;
-        final gamePhase = gameData['phase'] as String? ?? 'DRAW_PHASE';
-        final currentTurnPlayerId = gameData['currentTurnPlayerId'] as String? ?? '';
-        final isMyTurn = currentTurnPlayerId == myUid;
-
-        final handData = latestHandSnap?.data();
-        final handRound = (handData?['round'] as int?);
-
-        // If a new round has started on server, but this client's privateHand snapshot
-        // is still from a previous round, DO NOT emit the stale previous-round hand!
-        if (handRound != null && handRound < gameRound) {
-          return;
-        }
-
-        final rawCards = (handData?['cards'] as List<dynamic>?) ?? [];
-        final parsedHand = <Card>[];
-        for (final c in rawCards) {
-          if (c is int) {
-            parsedHand.add(Card.fromInt(c));
-          } else if (c is Map<String, dynamic>) {
-            if (c['val'] != null) {
-              parsedHand.add(Card.fromInt(c['val'] as int));
-            } else if (c['intVal'] != null) {
-              parsedHand.add(Card.fromInt(c['intVal'] as int));
-            } else {
-              try {
-                parsedHand.add(Card.fromJson(c));
-              } catch (_) {}
-            }
-          }
-        }
-
-        List<Card> finalHand = parsedHand;
-        if (finalHand.isEmpty && _mockPrivateHands.containsKey('${gameId}_$myUid')) {
-          finalHand = _mockPrivateHands['${gameId}_$myUid']!;
-        }
-
-        // Hand Invariant Reconciliation on Reconnect / Snapshot:
-        // If client hand has 14 cards, but the server game is in DRAW_PHASE or turn passed:
-        // Automatically trim surplus card and synchronize canonical 13-card hand in Firestore!
-        if (finalHand.length > 13 && (gamePhase == 'DRAW_PHASE' || !isMyTurn)) {
-          debugPrint('[MultiplayerService] Reconciling 14-card deadlock for . Auto-trimming hand to 13 cards.');
-          finalHand = finalHand.sublist(0, 13);
-          privateHandRef.update({
-            'cards': finalHand.map((c) => c.toInt()).toList(),
-            'serverUpdatedAt': FieldValue.serverTimestamp(),
-          }).catchError((e) {
-            debugPrint('[MultiplayerService] Reconcile privateHand error: ');
-          });
-        }
-
-        final parsedGame = MultiplayerGameState.fromJson(latestGameSnap!.data()!, myHand: finalHand);
-        _mockGames[gameId] = parsedGame;
-        controller.add(parsedGame);
-      }
-
-      final gameSub = gameRef.snapshots().listen((gSnap) {
-        setOffline(gSnap.metadata.isFromCache);
-        latestGameSnap = gSnap;
-        emitCombined();
-      }, onError: (e) {
-        debugPrint('[MultiplayerService] gameRef snapshot error: $e');
-        setOffline(true);
+    final firestore = _firestore;
+    if (firestore == null) {
+      return _watchLocal(_getOrCreateGameController(gameId).stream, () => _mockGames[gameId]).map((game) {
+        final hand = _mockPrivateHands['${gameId}_$myUid'] ?? [];
+        return game.copyWith(myHand: List<Card>.unmodifiable(hand));
       });
-
-      final handSub = privateHandRef.snapshots().listen((hSnap) {
-        latestHandSnap = hSnap;
-        emitCombined();
-      }, onError: (e) {
-        debugPrint('[MultiplayerService] privateHandRef snapshot error: $e');
-      });
-
-      controller.onCancel = () {
-        gameSub.cancel();
-        handSub.cancel();
-      };
-
-      return controller.stream;
     }
 
-    return _getOrCreateGameController(gameId).stream.map((g) {
-      final hand = _mockPrivateHands['${gameId}_$myUid'] ?? [];
-      return g.copyWith(myHand: hand);
+    final gameRef = firestore.collection('games').doc(gameId);
+    final privateHandRef = gameRef.collection('privateHands').doc(myUid);
+    final controller = StreamController<MultiplayerGameState>();
+    StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? gameSub;
+    StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? handSub;
+    Map<String, dynamic>? gameData;
+    Map<String, dynamic>? handData;
+    var cancelled = false;
+
+    void emit() {
+      final game = gameData;
+      final hand = handData;
+      if (game == null || hand == null || controller.isClosed) return;
+      final players = game['players'] as List<dynamic>;
+      final own = players.whereType<Map>().where((player) => player['uid'] == myUid).firstOrNull;
+      if (own == null || own['handVersion'] != hand['version'] ||
+          game['currentRound'] != hand['round']) return;
+      final cards = (hand['cards'] as List<dynamic>).cast<int>().map(Card.fromInt).toList();
+      final view = MultiplayerGameState.fromJson({
+        ...game,
+        if (hand['revealedJoker'] is int) 'openJoker': hand['revealedJoker'],
+      }, myHand: cards);
+      _mockGames[gameId] = view;
+      controller.add(view);
+    }
+
+    controller.onListen = () async {
+      try {
+        // Migrates saved games from either old deck representation before reading.
+        await _gameAction(gameId, 'sync', idempotent: false);
+      } on FirebaseFunctionsException catch (error, stack) {
+        if (cancelled) return;
+        if (!{'unavailable', 'deadline-exceeded'}.contains(error.code)) {
+          controller.addError(error, stack);
+          return;
+        }
+      } catch (error, stack) {
+        if (!cancelled) controller.addError(error, stack);
+        return;
+      }
+      if (cancelled) return;
+      gameSub = gameRef.snapshots().listen((snapshot) {
+        gameData = snapshot.data();
+        emit();
+      }, onError: controller.addError);
+      handSub = privateHandRef.snapshots().listen((snapshot) {
+        handData = snapshot.data();
+        emit();
+      }, onError: controller.addError);
+    };
+    controller.onCancel = () async {
+      cancelled = true;
+      await gameSub?.cancel();
+      await handSub?.cancel();
+    };
+    return controller.stream;
+  }
+
+  Stream<T> _watchLocal<T>(Stream<T> changes, T? Function() current) {
+    return Stream.multi((controller) {
+      final subscription = changes.listen(controller.add,
+        onError: controller.addError, onDone: controller.close);
+      controller.onCancel = subscription.cancel;
+      final initial = current();
+      if (initial != null) controller.add(initial);
     });
   }
 
@@ -3795,6 +2362,7 @@ class MultiplayerService {
   }
 
   void cleanupTable(String tableId) {
+    _mockTablePasswords.remove(tableId);
     _tableControllers[tableId]?.close();
     _tableControllers.remove(tableId);
     _mockTables.remove(tableId);
@@ -3804,6 +2372,6 @@ class MultiplayerService {
     _gameControllers[gameId]?.close();
     _gameControllers.remove(gameId);
     _mockGames.remove(gameId);
-    _mockPrivateHands.removeWhere((k, _) => k.startsWith('_'));
+    _mockPrivateHands.removeWhere((key, _) => key.startsWith('${gameId}_'));
   }
 }
