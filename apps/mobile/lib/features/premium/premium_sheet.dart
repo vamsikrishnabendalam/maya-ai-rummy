@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -59,7 +60,7 @@ class PremiumSheet extends ConsumerWidget {
                   if (premium) _ActivePlan(user!.premium) else ...[
                     const _Benefits(),
                     const SizedBox(height: 18),
-                    _Plans(state: state, user: user, onBuy: controller.buy),
+                    _Plans(state: state, user: user, onBuy: controller.buy, onRetry: controller.retry),
                   ],
                   if (state.message != null) ...[
                     const SizedBox(height: 12),
@@ -166,11 +167,12 @@ class _Benefits extends StatelessWidget {
 }
 
 class _Plans extends StatelessWidget {
-  const _Plans({required this.state, required this.user, required this.onBuy});
+  const _Plans({required this.state, required this.user, required this.onBuy, required this.onRetry});
 
   final PremiumState state;
   final MultiplayerUser? user;
   final void Function(PremiumOffer) onBuy;
+  final VoidCallback onRetry;
 
   @override
   Widget build(BuildContext context) {
@@ -180,10 +182,27 @@ class _Plans extends StatelessWidget {
           child: Padding(padding: EdgeInsets.all(16), child: CircularProgressIndicator(color: _gold)),
         );
       case PremiumPhase.unavailable:
-        return const _Note(
-          icon: Icons.android_rounded,
-          text: 'Subscribe in the Maya Rummy Android app from Google Play. '
-              'Premium then works here too when you sign in with the same account.',
+        if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
+          return const _Note(
+            icon: Icons.android_rounded,
+            text: 'Subscribe in the Maya Rummy Android app from Google Play. '
+                'Premium then works here too when you sign in with the same account.',
+          );
+        }
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const _Note(
+              icon: Icons.cloud_off_rounded,
+              text: "Premium plans couldn't be loaded from Google Play. Check that the Play Store "
+                  'is installed and signed in, then try again.',
+            ),
+            const SizedBox(height: 8),
+            TextButton(
+              onPressed: onRetry,
+              child: const Text('Try again', style: TextStyle(color: _gold)),
+            ),
+          ],
         );
       default:
         break;

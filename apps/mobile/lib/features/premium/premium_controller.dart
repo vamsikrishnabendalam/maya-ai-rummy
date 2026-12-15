@@ -242,6 +242,16 @@ class PremiumController extends StateNotifier<PremiumState> {
     }
   }
 
+  /// "Try again" after Google Play was unavailable.
+  Future<void> retry() async {
+    _set(state.copyWith(phase: PremiumPhase.loading, clearMessage: true));
+    if (_sub == null) {
+      await start();
+    } else {
+      await loadOffers();
+    }
+  }
+
   Future<void> loadOffers() async {
     try {
       // Monthly first, then yearly.

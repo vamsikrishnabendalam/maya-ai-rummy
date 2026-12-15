@@ -61,6 +61,7 @@ android {
             // `flutter run --release` still works; Play Console will reject such a build.
             signingConfig = if (hasReleaseKey) signingConfigs.getByName("release")
                 else signingConfigs.getByName("debug")
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
 }
