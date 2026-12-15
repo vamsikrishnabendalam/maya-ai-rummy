@@ -34,7 +34,7 @@ class PremiumTile extends ConsumerWidget {
                     Text(premium ? 'Premium is active' : 'Go ad-free with Premium',
                         style: const TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.w800)),
                     const SizedBox(height: 2),
-                    Text(premium ? 'Thanks for supporting Maya Rummy' : 'No banners, no ads between matches',
+                    Text(premium ? 'Thanks for supporting Maya Rummy' : 'No ads between matches',
                         style: const TextStyle(color: Colors.white70, fontSize: 11.5)),
                   ],
                 ),

@@ -7,19 +7,19 @@ import '../../features/rewards/ads/rewarded_ad_player.dart';
 
 /// AdMob wiring: consent (UMP), SDK start-up, interstitial pacing.
 ///
+/// Ads only appear between games (interstitials after a match) and as
+/// optional reward videos. Menu screens stay ad-free: no banners.
+///
 /// Ad unit IDs come from `--dart-define` at build time and default to Google's
 /// sample units, which only ever serve test ads:
 ///
 ///   flutter build appbundle --release \
-///     --dart-define=ADMOB_BANNER_ID=ca-app-pub-xxx/yyy \
 ///     --dart-define=ADMOB_INTERSTITIAL_ID=ca-app-pub-xxx/zzz \
 ///     --dart-define=ADMOB_REWARDED_ID=ca-app-pub-xxx/www
 class AdsService {
   AdsService._();
   static final AdsService instance = AdsService._();
 
-  static const bannerUnitId = String.fromEnvironment('ADMOB_BANNER_ID',
-      defaultValue: 'ca-app-pub-3940256099942544/6300978111');
   static const interstitialUnitId = String.fromEnvironment('ADMOB_INTERSTITIAL_ID',
       defaultValue: 'ca-app-pub-3940256099942544/1033173712');
   static const rewardedUnitId = String.fromEnvironment('ADMOB_REWARDED_ID',
@@ -38,7 +38,7 @@ class AdsService {
   /// Premium players see no ads. Set by [AdsGate] from the player's profile.
   final ValueNotifier<bool> premium = ValueNotifier<bool>(false);
 
-  /// Whether banners and interstitials may show now.
+  /// Whether interstitials may show now.
   bool get adsAllowed => ready.value && !premium.value;
 
   /// Applies the player's premium status: turning premium on drops any

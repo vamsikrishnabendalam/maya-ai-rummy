@@ -1,4 +1,3 @@
-import '../../../../core/widgets/google_ad_banner.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -241,9 +240,6 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                             ? _buildTabletLayout(context)
                             : _buildMobileLayout(context),
               ),
-
-              // AdMob banner (menu screens only, never on the game table)
-              const GoogleAdBanner(),
 
               // Bottom Navigation (shown on mobile / tablet)
               if (!isDesktop)

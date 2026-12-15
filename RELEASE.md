@@ -51,7 +51,7 @@ Bump `version:` in `apps/mobile/pubspec.yaml` (`1.0.1+2`: the number after `+`
 must increase every upload). Then, from `apps/mobile`:
 
 ```powershell
-flutter build appbundle --release --dart-define=ADMOB_BANNER_ID=ca-app-pub-xxx/yyy --dart-define=ADMOB_INTERSTITIAL_ID=ca-app-pub-xxx/zzz --dart-define=ADMOB_REWARDED_ID=ca-app-pub-xxx/www
+flutter build appbundle --release --dart-define=ADMOB_INTERSTITIAL_ID=ca-app-pub-xxx/zzz --dart-define=ADMOB_REWARDED_ID=ca-app-pub-xxx/www
 ```
 
 Upload `build/app/outputs/bundle/release/app-release.aab`.

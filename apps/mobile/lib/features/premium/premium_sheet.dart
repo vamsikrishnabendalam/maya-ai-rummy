@@ -130,7 +130,7 @@ class _Benefits extends StatelessWidget {
   const _Benefits();
 
   static const _items = [
-    (Icons.block_rounded, 'No ads', 'No banners and no full-screen ads after matches.'),
+    (Icons.block_rounded, 'No ads', 'No full-screen ads between matches.'),
     (Icons.play_circle_outline_rounded, 'Free coins stay yours', 'Reward videos are still there if you want extra coins.'),
     (Icons.workspace_premium_rounded, 'Premium badge', 'A gold badge on your profile.'),
     (Icons.devices_rounded, 'Everywhere you sign in', 'Works on your phone and on the website.'),
