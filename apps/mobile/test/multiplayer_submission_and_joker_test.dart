@@ -45,6 +45,9 @@ class MockAuthNotifier extends StateNotifier<MultiplayerUser?> implements AuthNo
 
   @override
   Future<void> signOut() async => state = null;
+
+  @override
+  Future<void> deleteAccount() async => state = null;
 }
 
 void main() {

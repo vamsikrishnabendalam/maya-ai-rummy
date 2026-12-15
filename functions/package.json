@@ -9,7 +9,8 @@
     "start": "npm run shell",
     "deploy": "firebase deploy --only functions",
     "logs": "firebase functions:log",
-    "test": "node --test test/rules.test.js test/multiplayer.test.js"
+    "test": "node --test test/rules.test.js test/multiplayer.test.js test/voice.test.js test/adRewards.test.js test/premium.test.js",
+    "test:sim": "node test/game_matrix.sim.js 5"
   },
   "engines": {
     "node": "22"
@@ -17,7 +18,9 @@
   "main": "index.js",
   "dependencies": {
     "firebase-admin": "^12.0.0",
-    "firebase-functions": "^5.0.0"
+    "firebase-functions": "^5.0.0",
+    "google-auth-library": "^9.15.1",
+    "livekit-server-sdk": "^2.20.2"
   },
   "devDependencies": {
     "eslint": "^8.15.0",

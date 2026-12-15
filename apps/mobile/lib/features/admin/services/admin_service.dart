@@ -420,6 +420,14 @@ class AdminService {
     });
   }
 
+  /// Gives a player Premium for [days] days, or removes it when [days] is 0.
+  Future<void> setPlayerPremium({required String targetUid, required int days, required String reason}) async {
+    if (_firestore == null) return;
+    await FirebaseFunctions.instance.httpsCallable('adminSetPremium').call({
+      'targetUid': targetUid, 'days': days, 'reason': reason,
+    });
+  }
+
   /// Manually unlock and grant an achievement to a player
   Future<void> grantPlayerAchievement({
     required String adminUid,

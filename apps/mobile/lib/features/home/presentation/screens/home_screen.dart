@@ -1,3 +1,4 @@
+import '../../../../core/widgets/google_ad_banner.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -203,6 +204,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     final size = MediaQuery.of(context).size;
     final isDesktop = size.width >= 1050;
     final isTablet = size.width >= 700 && size.width < 1050;
+    // Phones held sideways (how the Android app always runs).
+    final isShortLandscape = size.width > size.height && size.height < 500;
 
     return Scaffold(
       backgroundColor: AppColors.tableGradientTop,
@@ -232,10 +235,15 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
               Expanded(
                 child: isDesktop
                     ? _buildDesktopLayout(context)
-                    : isTablet
-                        ? _buildTabletLayout(context)
-                        : _buildMobileLayout(context),
+                    : isShortLandscape
+                        ? _buildLandscapePhoneLayout(context)
+                        : isTablet
+                            ? _buildTabletLayout(context)
+                            : _buildMobileLayout(context),
               ),
+
+              // AdMob banner (menu screens only, never on the game table)
+              const GoogleAdBanner(),
 
               // Bottom Navigation (shown on mobile / tablet)
               if (!isDesktop)
@@ -301,6 +309,60 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           const SizedBox(height: 18),
           const PlayerProgressWidget(),
           const SizedBox(height: 24),
+        ],
+      ),
+    );
+  }
+
+  // --- LANDSCAPE PHONE LAYOUT (height < 500) ---
+  // Two columns so "Play with Maya" is visible without scrolling: the brand
+  // is already in the top bar, so the large hero and avatar are skipped.
+  Widget _buildLandscapePhoneLayout(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Expanded(
+            flex: 5,
+            child: SingleChildScrollView(
+              physics: const BouncingScrollPhysics(),
+              child: Column(
+                children: [
+                  PlayWithMayaCTA(onPressed: () => _launchGame(context)),
+                  const SizedBox(height: 10),
+                  const GameCategorySelector(),
+                  const SizedBox(height: 10),
+                  const JokerModeSelector(),
+                  const SizedBox(height: 12),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            flex: 4,
+            child: SingleChildScrollView(
+              physics: const BouncingScrollPhysics(),
+              child: Column(
+                children: [
+                  GameModesSelector(
+                    onSelectAI: () => _launchGame(context),
+                    onSelectFriends: () => _launchMultiplayer(context),
+                  ),
+                  const SizedBox(height: 10),
+                  const DifficultySelector(isCompact: true),
+                  const SizedBox(height: 10),
+                  _buildMayaSettingsButton(context),
+                  const SizedBox(height: 10),
+                  const DailyChallengeCard(),
+                  const SizedBox(height: 10),
+                  const PlayerProgressWidget(),
+                  const SizedBox(height: 12),
+                ],
+              ),
+            ),
+          ),
         ],
       ),
     );

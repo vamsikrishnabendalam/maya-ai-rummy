@@ -65,6 +65,10 @@ class AuthNotifier extends StateNotifier<MultiplayerUser?> {
   Future<void> signOut() async {
     await _authService.signOut();
   }
+
+  Future<void> deleteAccount() async {
+    await _authService.deleteAccount();
+  }
 }
 
 final authProvider = StateNotifierProvider<AuthNotifier, MultiplayerUser?>((ref) {

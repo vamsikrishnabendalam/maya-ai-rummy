@@ -253,6 +253,22 @@ class MultiplayerGameNotifier extends StateNotifier<MultiplayerGameTableState> {
 
   bool _isOpeningClosedJoker = false;
 
+  /// (gameId:round) keys for which the snapshot listener already auto-requested
+  /// openClosedJoker. Auto-open is attempted at most once per deal so a server
+  /// rejection cannot turn into a retry on every snapshot.
+  final Set<String> _autoJokerOpenAttempts = {};
+
+  /// Joker card of the secret-joker reveal triggered by THIS multiplayer flow.
+  /// The table only shows the shared gameUIProvider reveal overlay when it matches,
+  /// so a stale Maya single-player reveal never leaks onto the multiplayer table.
+  Card? _pendingJokerReveal;
+  Card? get pendingJokerReveal => _pendingJokerReveal;
+
+  bool _isSubmittingFinalHand = false;
+
+  /// True while an openClosedJoker request is in flight (kept separate from isSubmitting).
+  bool get isOpeningClosedJoker => _isOpeningClosedJoker;
+
   MultiplayerGameNotifier(this._service, this._ref) : super(const MultiplayerGameTableState());
 
   bool get hasFirstLife {
@@ -425,7 +441,7 @@ class MultiplayerGameNotifier extends StateNotifier<MultiplayerGameTableState> {
       if (_service.isOnline && g.isClosedJoker && g.openJoker != null &&
           prevGame != null && !prevGame.hasPlayerOpenedJoker(user.uid) &&
           g.hasPlayerOpenedJoker(user.uid)) {
-        _ref.read(gameUIProvider.notifier).triggerSecretJokerReveal(g.openJoker!);
+        _triggerJokerReveal(g.openJoker!);
       }
 
       // Auto-unlock Closed Joker ONLY if dealt hand already contains a Pure Sequence (Life) on deal (13 cards, before any draw)
@@ -439,8 +455,11 @@ class MultiplayerGameNotifier extends StateNotifier<MultiplayerGameTableState> {
             !g.isRoundOver &&
             !g.isDeclaring &&
             g.status == 'IN_PROGRESS') {
-          if (SequenceValidator.hasPureSequenceInHand(allCards)) {
-            openClosedJoker();
+          final attemptKey = '${g.gameId}:${g.currentRound}';
+          if (!_autoJokerOpenAttempts.contains(attemptKey) &&
+              SequenceValidator.hasPureSequenceInHand(allCards)) {
+            _autoJokerOpenAttempts.add(attemptKey);
+            unawaited(openClosedJoker());
           }
         }
       }
@@ -515,14 +534,13 @@ class MultiplayerGameNotifier extends StateNotifier<MultiplayerGameTableState> {
     if (_isOpeningClosedJoker) return;
     _isOpeningClosedJoker = true;
 
-    state = state.copyWith(isSubmitting: true);
+    // Deliberately does NOT touch isSubmitting: this request is often fired
+    // automatically from the snapshot listener and must neither block the user's
+    // draw/discard nor clear the isSubmitting flag owned by another request.
     try {
       await _service.openClosedJoker(gameId: game.gameId, myUid: user.uid, expectedRound: game.currentRound);
       if (!_sameDeal(game)) return;
-      if (_service.isOnline) {
-        state = state.copyWith(isSubmitting: false);
-        return;
-      }
+      if (_service.isOnline) return;
       final updatedOpened = [...game.openedJokerPlayerUids, user.uid];
       final currentCardsCount = _allCards().length;
       final effectivePhase = (currentCardsCount >= 14 || state.hasDrawnThisTurn)
@@ -541,18 +559,37 @@ class MultiplayerGameNotifier extends StateNotifier<MultiplayerGameTableState> {
         cardGroups: updatedGroups,
         currentScore: score,
         hasDrawnThisTurn: (currentCardsCount >= 14 || effectivePhase == 'DISCARD_PHASE') && game.isMyTurn(user.uid),
-        isSubmitting: false,
       );
 
       // Trigger royal reveal animation (matches Maya AI single player)
       if (updatedGame.openJoker != null) {
-        _ref.read(gameUIProvider.notifier).triggerSecretJokerReveal(updatedGame.openJoker!);
+        _triggerJokerReveal(updatedGame.openJoker!);
       }
     } catch (e) {
-      if (_sameDeal(game)) state = state.copyWith(isSubmitting: false, statusMessage: e.toString());
+      if (_sameDeal(game)) state = state.copyWith(statusMessage: e.toString());
     } finally {
       _isOpeningClosedJoker = false;
     }
+  }
+
+  void _triggerJokerReveal(Card joker) {
+    _pendingJokerReveal = joker;
+    _ref.read(gameUIProvider.notifier).triggerSecretJokerReveal(joker);
+  }
+
+  /// Dismisses a multiplayer-triggered secret joker reveal overlay.
+  void dismissJokerReveal() {
+    _pendingJokerReveal = null;
+    _ref.read(gameUIProvider.notifier).dismissSecretJokerReveal();
+  }
+
+  /// Stops listening to the Firestore game/hand snapshots (e.g. when the table
+  /// screen is disposed). In-flight snapshot callbacks are ignored via the
+  /// generation bump. Cached state is kept so re-entering the table is seamless.
+  void stopWatching() {
+    _sub?.cancel();
+    _sub = null;
+    _subscriptionGeneration++;
   }
 
   bool _sameDeal(MultiplayerGameState game) => mounted &&
@@ -717,6 +754,7 @@ class MultiplayerGameNotifier extends StateNotifier<MultiplayerGameTableState> {
     final game = state.gameState;
     if (user == null || game == null) return;
     if (!game.isMyTurn(user.uid) || !game.isDrawPhase || game.isDeclaring) return;
+    if (state.isSubmitting) return;
 
     state = state.copyWith(isSubmitting: true, isHandLocked: true);
     try {
@@ -731,6 +769,7 @@ class MultiplayerGameNotifier extends StateNotifier<MultiplayerGameTableState> {
         statusMessage: 'You have dropped from this round.',
       );
     } catch (e) {
+      if (!_sameDeal(game)) return;
       state = state.copyWith(
         isSubmitting: false,
         isHandLocked: false,
@@ -739,11 +778,21 @@ class MultiplayerGameNotifier extends StateNotifier<MultiplayerGameTableState> {
     }
   }
 
+  /// Result returned by [declareHand] when the request was NOT sent because another
+  /// request is in flight or the round is already being declared. Callers must not
+  /// treat it as a successful declaration (check [isBusyDeclareResult]).
+  static const Map<String, dynamic> declareBusyResult = {
+    'skipped': true,
+    'message': 'Please wait…',
+  };
+
+  static bool isBusyDeclareResult(Map<String, dynamic>? res) => res != null && res['skipped'] == true;
+
   // Declare Hand
   Future<Map<String, dynamic>?> declareHand({Card? finishCard}) async {
     final currentGame = state.gameState;
     if (state.isSubmitting || (currentGame != null && (currentGame.isDeclaring || currentGame.status == 'DECLARING' || currentGame.status == 'COMPLETED'))) {
-      return {'isValid': true, 'message': 'Declaration already in progress'};
+      return declareBusyResult;
     }
     final allCards = _allCards();
     if (allCards.length < 13) {
@@ -819,6 +868,10 @@ class MultiplayerGameNotifier extends StateNotifier<MultiplayerGameTableState> {
     final user = _ref.read(authProvider);
     final game = state.gameState;
     if (user == null || game == null) return;
+    // In-flight guard against double taps (separate flag so a concurrent
+    // isSubmitting owner is never cleared by us).
+    if (_isSubmittingFinalHand || game.submittedPlayerUids.contains(user.uid)) return;
+    _isSubmittingFinalHand = true;
 
     state = state.copyWith(isSubmitting: true);
     try {
@@ -842,7 +895,9 @@ class MultiplayerGameNotifier extends StateNotifier<MultiplayerGameTableState> {
         statusMessage: 'Final hand submitted! Waiting for other players...',
       );
     } catch (e) {
-      state = state.copyWith(isSubmitting: false, statusMessage: e.toString());
+      if (_sameDeal(game)) state = state.copyWith(isSubmitting: false, statusMessage: e.toString());
+    } finally {
+      _isSubmittingFinalHand = false;
     }
   }
 
@@ -1114,7 +1169,8 @@ class MultiplayerGameNotifier extends StateNotifier<MultiplayerGameTableState> {
     if (game == null || user == null || game.status != 'IN_PROGRESS') return;
     if (game.currentTurnPlayerId != user.uid) return;
 
-    await _runTimerAction(() => _service.forceAdvanceTurnOnTimeout(game.gameId));
+    await _runTimerAction(() => _service.forceAdvanceTurnOnTimeout(game.gameId,
+        expectedRound: game.currentRound, expectedTurnNumber: game.turnNumber));
   }
 
   bool _isHeartbeatInProgress = false;
@@ -1168,7 +1224,8 @@ class MultiplayerGameNotifier extends StateNotifier<MultiplayerGameTableState> {
   Future<void> forceAdvanceTurnOnTimeout() async {
     final game = state.gameState;
     if (game == null || game.status != 'IN_PROGRESS') return;
-    await _runTimerAction(() => _service.forceAdvanceTurnOnTimeout(game.gameId));
+    await _runTimerAction(() => _service.forceAdvanceTurnOnTimeout(game.gameId,
+        expectedRound: game.currentRound, expectedTurnNumber: game.turnNumber));
   }
 
   /// Start next round immediately (e.g. host clicks 'Deal Now' during ROUND_OVER)
@@ -1212,6 +1269,31 @@ class MultiplayerGameNotifier extends StateNotifier<MultiplayerGameTableState> {
       state = state.copyWith(isSubmitting: false, statusMessage: e.toString());
       rethrow;
     }
+  }
+
+  /// Player confirmed leaving the table mid-match. During their own turn before
+  /// drawing this performs a real drop (penalty); then it tells the server the
+  /// player is leaving (best effort) and stops watching the game.
+  Future<void> leaveGame() async {
+    final game = state.gameState;
+    final user = _ref.read(authProvider);
+    if (game != null && user != null && !game.isCompleted) {
+      final me = game.players.where((p) => p.uid == user.uid).firstOrNull;
+      final isActive = me != null && me.status == 'ACTIVE';
+      // Not before the first move: the server cancels and refunds a coin match left that early,
+      // which a drop would turn into a win for the opponent.
+      final firstMove = game.currentRound == 1 && game.turnNumber == 0;
+      if (isActive && !firstMove && game.status == 'IN_PROGRESS' && game.isMyTurn(user.uid) &&
+          game.isDrawPhase && !state.isSubmitting) {
+        await dropGame();
+      }
+      try {
+        await _service.leaveGame(gameId: game.gameId, tableId: game.tableId, uid: user.uid);
+      } catch (error) {
+        debugPrint('[MultiplayerGameNotifier] leaveGame failed: $error');
+      }
+    }
+    stopWatching();
   }
 
   void groupSelectedCards([List<Card>? cardsToGroup]) {

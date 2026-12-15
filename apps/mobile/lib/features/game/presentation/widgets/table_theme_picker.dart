@@ -35,12 +35,16 @@ class CompactTableHeader extends StatelessWidget {
     required this.status,
     required this.onMenu,
     this.players,
+    this.banner,
   });
 
   final String detail;
   final String status;
   final VoidCallback onMenu;
   final int? players;
+
+  /// Large turn banner shown instead of the small status line.
+  final Widget? banner;
 
   @override
   Widget build(BuildContext context) {
@@ -78,10 +82,16 @@ class CompactTableHeader extends StatelessWidget {
                       icon: const Icon(Icons.menu_rounded)),
                 ],
               ),
-              Text(status,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 11, color: Colors.white70)),
+              if (banner != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 2, right: 8),
+                  child: Center(child: banner),
+                )
+              else
+                Text(status,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 13, color: Colors.white70)),
             ],
           ),
         ),

@@ -140,8 +140,10 @@ class MultiplayerService {
       ...data,
       if (idempotent) 'actionId': '${DateTime.now().microsecondsSinceEpoch}_${generateRoomCode(16)}',
     };
+    // A function waking from a cold start can take 7-10 s before it answers;
+    // a shorter timeout reports a failure for a call that actually succeeded.
     final callable = _functions!.httpsCallable(
-      name, options: HttpsCallableOptions(timeout: const Duration(seconds: 8)),
+      name, options: HttpsCallableOptions(timeout: const Duration(seconds: 25)),
     );
     for (var attempt = 0; ; attempt++) {
       final stopwatch = Stopwatch()..start();
@@ -280,10 +282,11 @@ class MultiplayerService {
     String? password,
   }) async {
     if (isOnline) {
+      // Safe to retry: joining a table you already sit at returns your seat.
       return _remote('joinTable', {
         'roomCode': roomCode, 'password': password,
         'displayName': user.displayName, 'photoURL': user.photoURL,
-      });
+      }, idempotent: true);
     }
     final cleanCode = roomCode.toUpperCase().trim();
 
@@ -404,6 +407,31 @@ class MultiplayerService {
       _mockTables[tableId] = updated;
       _getOrCreateTableController(tableId).add(updated);
 
+    }
+  }
+
+  /// Player leaves a game that is already running (after confirming the exit dialog).
+  ///
+  /// The server's `leaveTable` turns this into a `leaveGame` forfeit while the table is
+  /// PLAYING: the extra card is returned, the turn moves on and the player is not dealt
+  /// into later rounds. Before the first move of a coin match that would leave one
+  /// player, the match is cancelled and every entry fee refunded instead.
+  Future<void> leaveGame({required String gameId, required String tableId, required String uid}) async {
+    if (tableId.isNotEmpty) {
+      await leaveTable(tableId, uid);
+    } else if (gameId.isNotEmpty && isOnline) {
+      await _gameAction(gameId, 'leaveGame');
+    }
+  }
+
+  /// Tells the server this seated lobby player is still here. Seats not seen for
+  /// 5 minutes are released (and refunded) by the scheduled sweep.
+  Future<void> pingLobbyPresence(String tableId) async {
+    if (!isOnline || tableId.isEmpty) return;
+    try {
+      await _remote('updatePresence', {'tableId': tableId});
+    } catch (e) {
+      debugPrint('[MultiplayerService] lobby presence ping failed: $e');
     }
   }
 
@@ -1939,10 +1967,22 @@ class MultiplayerService {
   /// Forces turn advancement when a player exceeds their turn deadline.
   /// After 1 miss (timeout), the player is eliminated with their current score.
   /// A card is picked from the closed deck and dropped into the open pile (or the drawn card is discarded).
-  Future<void> forceAdvanceTurnOnTimeout(String gameId) {
+  ///
+  /// Timer-driven: at most one tick per game waits in the action queue at a time
+  /// (de-duplicated), and a tick whose [expectedRound]/[expectedTurnNumber] no
+  /// longer match the latest known game state is dropped as stale.
+  Future<void> forceAdvanceTurnOnTimeout(String gameId, {int? expectedRound, int? expectedTurnNumber}) {
     return actionQueue.enqueue<void>(
       actionType: 'TURN_TIMEOUT',
+      dedupeKey: 'TURN_TIMEOUT_$gameId',
       task: () async {
+    final known = _mockGames[gameId];
+    if (known != null &&
+        ((expectedRound != null && known.currentRound != expectedRound) ||
+         (expectedTurnNumber != null && known.turnNumber != expectedTurnNumber))) {
+      debugPrint('[MultiplayerService] Dropping stale TURN_TIMEOUT tick for $gameId');
+      return;
+    }
     if (isOnline) {
       await _gameAction(gameId, 'tick', idempotent: false);
       return;
@@ -2280,39 +2320,52 @@ class MultiplayerService {
     Map<String, dynamic>? gameData;
     Map<String, dynamic>? handData;
     var cancelled = false;
+    var hasEmitted = false;
+    // Last hand that was confirmed consistent with the game doc (S7). Only reused
+    // for players who are no longer seated/active, whose hand is not interactive.
+    List<Card> lastConsistentCards = const [];
+    int? lastRevealedJoker;
+
+    void push(Map<String, dynamic> game, List<Card> cards, int? revealedJoker) {
+      final view = MultiplayerGameState.fromJson({
+        ...game,
+        if (revealedJoker != null) 'openJoker': revealedJoker,
+      }, myHand: cards);
+      _mockGames[gameId] = view;
+      hasEmitted = true;
+      controller.add(view);
+    }
 
     void emit() {
       final game = gameData;
       final hand = handData;
-      if (game == null || hand == null || controller.isClosed) return;
-      final players = game['players'] as List<dynamic>;
+      if (game == null || controller.isClosed) return;
+      final players = (game['players'] as List<dynamic>?) ?? const [];
       final own = players.whereType<Map>().where((player) => player['uid'] == myUid).firstOrNull;
-      if (own == null || own['handVersion'] != hand['version'] ||
-          game['currentRound'] != hand['round']) return;
-      final cards = (hand['cards'] as List<dynamic>).cast<int>().map(Card.fromInt).toList();
-      final view = MultiplayerGameState.fromJson({
-        ...game,
-        if (hand['revealedJoker'] is int) 'openJoker': hand['revealedJoker'],
-      }, myHand: cards);
-      _mockGames[gameId] = view;
-      controller.add(view);
-    }
-
-    controller.onListen = () async {
-      try {
-        // Migrates saved games from either old deck representation before reading.
-        await _gameAction(gameId, 'sync', idempotent: false);
-      } on FirebaseFunctionsException catch (error, stack) {
-        if (cancelled) return;
-        if (!{'unavailable', 'deadline-exceeded'}.contains(error.code)) {
-          controller.addError(error, stack);
-          return;
-        }
-      } catch (error, stack) {
-        if (!cancelled) controller.addError(error, stack);
+      final handMatches = own != null && hand != null &&
+          own['handVersion'] == hand['version'] && game['currentRound'] == hand['round'];
+      if (handMatches) {
+        // S7: the hand is only ever paired with the game doc revision that wrote it.
+        final cards = (hand['cards'] as List<dynamic>).cast<int>().map(Card.fromInt).toList();
+        final joker = hand['revealedJoker'] is int ? hand['revealedJoker'] as int : null;
+        lastConsistentCards = List<Card>.unmodifiable(cards);
+        lastRevealedJoker = joker;
+        push(game, cards, joker);
         return;
       }
-      if (cancelled) return;
+      // C13: a player who is no longer seated (removed by host, forfeited,
+      // eliminated, or the game is over) must still receive game-doc updates so
+      // the UI can show "removed"/game over instead of freezing.
+      final notSeated = own == null || own['forfeited'] == true || own['status'] == 'ELIMINATED' ||
+          game['status'] == 'COMPLETED';
+      if (!notSeated) return; // wait for the matching hand revision
+      final sameRound = hand == null || game['currentRound'] == hand['round'];
+      push(game, own == null || !sameRound ? const [] : lastConsistentCards,
+          own == null ? null : lastRevealedJoker);
+    }
+
+    void subscribe() {
+      if (cancelled || gameSub != null) return;
       gameSub = gameRef.snapshots().listen((snapshot) {
         gameData = snapshot.data();
         emit();
@@ -2320,7 +2373,56 @@ class MultiplayerService {
       handSub = privateHandRef.snapshots().listen((snapshot) {
         handData = snapshot.data();
         emit();
-      }, onError: controller.addError);
+      }, onError: (Object error, StackTrace stack) {
+        // A removed/unseated player may lose read access to their private hand;
+        // keep streaming the game doc in that case instead of failing the stream.
+        debugPrint('[MultiplayerService] Private hand stream error for $gameId: $error');
+        handData = null;
+        final players = (gameData?['players'] as List<dynamic>?) ?? const [];
+        final own = players.whereType<Map>().where((player) => player['uid'] == myUid).firstOrNull;
+        final seatedActive = own != null && own['forfeited'] != true && own['status'] != 'ELIMINATED';
+        if (seatedActive && gameData?['status'] != 'COMPLETED') {
+          controller.addError(error, stack);
+        } else {
+          emit();
+        }
+      });
+    }
+
+    controller.onListen = () async {
+      // Migrates saved games from either old deck representation before reading.
+      // C13: retry with backoff on ANY failure and subscribe to Firestore anyway, so a
+      // single failed sync can never leave the table without live updates.
+      const backoff = [Duration(seconds: 1), Duration(seconds: 2), Duration(seconds: 4),
+        Duration(seconds: 8), Duration(seconds: 16)];
+      for (var attempt = 0; ; attempt++) {
+        Object? failure;
+        StackTrace? failureStack;
+        try {
+          await _gameAction(gameId, 'sync', idempotent: false);
+        } catch (error, stack) {
+          failure = error;
+          failureStack = stack;
+        }
+        if (cancelled) return;
+        if (failure == null) {
+          subscribe();
+          return;
+        }
+        debugPrint('[MultiplayerService] Initial sync for $gameId failed (attempt ${attempt + 1}): $failure');
+        // Still subscribe after the first failure; later retries run in the background.
+        subscribe();
+        // A game that doesn't exist or isn't ours won't fix itself: fail fast.
+        final permanent = failure is FirebaseFunctionsException &&
+            const {'not-found', 'permission-denied', 'invalid-argument', 'unauthenticated'}
+                .contains(failure.code);
+        if (permanent || attempt >= backoff.length) {
+          if (!hasEmitted && !controller.isClosed) controller.addError(failure, failureStack);
+          return;
+        }
+        await Future<void>.delayed(backoff[attempt]);
+        if (cancelled) return;
+      }
     };
     controller.onCancel = () async {
       cancelled = true;

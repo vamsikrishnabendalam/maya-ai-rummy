@@ -67,11 +67,28 @@ test('timeout discards a legal card even when the timed-out player is absent', (
   assert.equal(tick(game, deck, hands, expiry), null);
 });
 
+test('a no-limit table still caps an idle, connected turn at 120 s (S3)', () => {
+  const { game, deck, hands } = match(2, { turnTimerSeconds: 0 });
+  assert.equal(game.turnTimerSeconds, 0);
+  assert.equal(game.turnDeadline, new Date(now + 120000).toISOString());
+  play(game, deck, hands, 'p0', 'heartbeat', {}, now + 100000);
+  play(game, deck, hands, 'p1', 'heartbeat', {}, now + 100000);
+  assert.equal(tick(game, deck, hands, now + 120000), null);
+  tick(game, deck, hands, now + 124000);
+  assert.equal(game.status, 'IN_PROGRESS');
+  assert.equal(game.currentTurnPlayerId, 'p1');
+  assert.equal(game.players[0].misses, 1);
+  assert.equal(hands.p0.cards.length, 13);
+});
+
 test('an abrupt disconnect still expires at a no-limit table', () => {
   const { game, deck, hands } = match(2, { turnTimerSeconds: 0 });
-  assert.equal(game.turnDeadline, null);
+  // p0 vanishes during p1's turn; p1 keeps playing inside the hidden cap.
+  play(game, deck, hands, 'p0', 'drawFromClosed', {}, now);
+  play(game, deck, hands, 'p0', 'discardCard', { card: hands.p0.cards[0] }, now);
   const expiry = now + 180000;
   play(game, deck, hands, 'p1', 'heartbeat', {}, expiry - 1000);
+  game.turnDeadline = new Date(expiry + 60000).toISOString();
   assert.equal(wakeAt(game), new Date(expiry).toISOString());
   tick(game, deck, hands, expiry);
   assert.equal(game.status, 'COMPLETED');
@@ -171,4 +188,91 @@ test('the Closed Joker stays private until a pure sequence is held at thirteen c
   assert.equal(hands.p0.revealedJoker, deck.joker);
   assert.equal(hands.p1.revealedJoker, undefined);
   assert.equal(game.openJoker, null);
+});
+
+test('host removing the last opponent in a coin match cancels it instead of paying the host (S1)', () => {
+  const startedAt = new Date(now).toISOString();
+  const { game, deck, hands } = match(2, { entryType: 'COIN', prizePool: 200, startedAt });
+  const out = play(game, deck, hands, 'p0', 'removePlayerByHost', { targetUid: 'p1' }, now + 2000);
+  assert.equal(out.cancelled, true);
+  assert.equal(game.status, 'COMPLETED');
+  assert.equal(game.winnerPlayerId, null);
+  // A free table keeps the old behaviour: the host simply wins.
+  const free = match(2, { entryType: 'FREE' });
+  const freeOut = play(free.game, free.deck, free.hands, 'p0', 'removePlayerByHost', { targetUid: 'p1' }, now);
+  assert.notEqual(freeOut.cancelled, true);
+  assert.equal(free.game.winnerPlayerId, 'p0');
+});
+
+test('once coin play has started the host cannot remove anyone (critic H1)', () => {
+  const startedAt = new Date(now).toISOString();
+  const late = match(2, { entryType: 'COIN', startedAt });
+  play(late.game, late.deck, late.hands, 'p0', 'drawFromClosed', {}, now);
+  play(late.game, late.deck, late.hands, 'p0', 'discardCard', { card: late.hands.p0.cards[0] }, now);
+  assert.throws(() => play(late.game, late.deck, late.hands, 'p0', 'removePlayerByHost', { targetUid: 'p1' }, now + 60000),
+    /once play has started/);
+  assert.equal(late.game.status, 'IN_PROGRESS');
+  // Waiting past the start window without moving does not reopen it either.
+  const idle = match(3, { entryType: 'COIN', startedAt });
+  assert.throws(() => play(idle.game, idle.deck, idle.hands, 'p0', 'removePlayerByHost', { targetUid: 'p1' }, now + 30000),
+    /once play has started/);
+});
+
+test('a coin match can only be cancelled in the first seconds, before any draw (S2, critic M1)', () => {
+  const startedAt = new Date(now).toISOString();
+  const fresh = match(3, { entryType: 'COIN', startedAt });
+  assert.equal(play(fresh.game, fresh.deck, fresh.hands, 'p0', 'endGameByHost', {}, now + 3000).cancelled, true);
+  const drawn = match(3, { entryType: 'COIN', startedAt });
+  play(drawn.game, drawn.deck, drawn.hands, 'p0', 'drawFromClosed', {}, now);
+  assert.throws(() => play(drawn.game, drawn.deck, drawn.hands, 'p0', 'endGameByHost', {}, now + 1000), /before the first move/);
+  const slow = match(3, { entryType: 'COIN', startedAt });
+  assert.throws(() => play(slow.game, slow.deck, slow.hands, 'p0', 'endGameByHost', {}, now + 11000), /before the first move/);
+  // A leave after the window in a 2-player coin match hands the match to the opponent (no free redeal).
+  const mull = match(2, { entryType: 'COIN', startedAt });
+  const left = play(mull.game, mull.deck, mull.hands, 'p1', 'leaveGame', {}, now + 15000);
+  assert.notEqual(left.cancelled, true);
+  assert.equal(mull.game.winnerPlayerId, 'p0');
+  // ...but inside the window (a lobby leave racing the start) everyone is refunded.
+  const race = match(2, { entryType: 'COIN', startedAt });
+  assert.equal(play(race.game, race.deck, race.hands, 'p1', 'leaveGame', {}, now + 1000).cancelled, true);
+  // Free tables can still be ended at any time.
+  const free = match(3, { entryType: 'FREE' });
+  play(free.game, free.deck, free.hands, 'p0', 'drawFromClosed', {}, now);
+  assert.equal(play(free.game, free.deck, free.hands, 'p0', 'endGameByHost', {}, now).cancelled, true);
+});
+
+test('leaveGame forfeits mid-turn, returns the extra card and never deals the leaver in again (S4)', () => {
+  const { game, deck, hands } = match(3, { gameMode: 'Pool 101' });
+  const before = physicalCards(game, deck, hands).sort((a, b) => a - b);
+  play(game, deck, hands, 'p0', 'drawFromClosed', {}, now);
+  const out = play(game, deck, hands, 'p0', 'leaveGame', {}, now);
+  assert.deepEqual(out.changed, ['p0']);
+  assert.equal(hands.p0.cards.length, 13);
+  assert.equal(game.players[0].forfeited, true);
+  assert.equal(game.currentTurnPlayerId, 'p1');
+  assert.deepEqual(physicalCards(game, deck, hands).sort((a, b) => a - b), before);
+  assert.equal(play(game, deck, hands, 'p0', 'leaveGame', {}, now), null);
+  // A second leaver leaves one player: the match ends and they win it.
+  play(game, deck, hands, 'p1', 'leaveGame', {}, now);
+  assert.equal(game.status, 'COMPLETED');
+  assert.equal(game.winnerPlayerId, 'p2');
+  assert.ok(game.players.filter(p => p.uid !== 'p2').every(p => p.status === 'ELIMINATED'));
+});
+
+test('a leaver at ROUND_OVER ends a two-player series for the opponent (S4)', () => {
+  const { game, deck, hands } = match(2, { gameMode: 'Best of 2 Deals' });
+  play(game, deck, hands, 'p0', 'dropGame', {}, now);
+  assert.equal(game.status, 'ROUND_OVER');
+  play(game, deck, hands, 'p0', 'leaveGame', {}, now);
+  assert.equal(game.status, 'COMPLETED');
+  assert.equal(game.winnerPlayerId, 'p1');
+});
+
+test('a leaver who dropped keeps the drop penalty, not the full penalty (S4)', () => {
+  const { game, deck, hands } = match(3, { gameMode: 'Points Rummy' });
+  play(game, deck, hands, 'p0', 'dropGame', {}, now);
+  const penalty = game.players[0].roundPenalty;
+  play(game, deck, hands, 'p0', 'leaveGame', {}, now);
+  assert.equal(game.players[0].roundPenalty, penalty);
+  assert.equal(game.players[0].forfeited, true);
 });

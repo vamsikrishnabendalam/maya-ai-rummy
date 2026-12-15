@@ -48,7 +48,7 @@ function createMultiplayer(functions, db) {
   }
 
   function profileAllowsPlay(profile, auth) {
-    requireState(!['SUSPENDED', 'BLOCKED'].includes(profile?.accountStatus), 'This account cannot join a match.', 'permission-denied');
+    requireState(!['SUSPENDED', 'BLOCKED', 'DELETING'].includes(profile?.accountStatus), 'This account cannot join a match.', 'permission-denied');
     return profile?.isGuest === true || isGuest(auth);
   }
 
@@ -188,6 +188,14 @@ function createMultiplayer(functions, db) {
 
   async function leaveTable(data, auth, kick = false) {
     const target = kick ? checkedId(data.targetUid, 'player ID') : auth.uid;
+    if (!kick && !data.lobbyOnly) {
+      const current = (await tables.doc(checkedId(data.tableId, 'table ID')).get()).data();
+      if (current?.status === 'PLAYING' && current.activeGameId &&
+          current.players?.some(entry => entry.uid === target)) {
+        const response = await gameAction({ gameId: current.activeGameId, action: 'leaveGame' }, auth);
+        return { success: true, forfeited: true, status: response.status };
+      }
+    }
     return db.runTransaction(async tx => {
       const doc = await tx.get(tables.doc(checkedId(data.tableId, 'table ID')));
       if (!doc.exists) return { success: true };
@@ -221,6 +229,47 @@ function createMultiplayer(functions, db) {
       }
       return { success: true };
     });
+  }
+
+  const LOBBY_STALE_MS = 5 * 60 * 1000;
+  // When the next lobby sweep should look at this table: 5 minutes after the oldest
+  // presence ping. Players on old app versions never ping and are never swept.
+  function presenceCheckAt(players) {
+    const seen = players.map(entry => Date.parse(entry.lastSeenAt)).filter(Number.isFinite);
+    return seen.length ? iso(Math.min(...seen) + LOBBY_STALE_MS) : null;
+  }
+
+  async function lobbyPresence(data, auth) {
+    const ref = tables.doc(checkedId(data.tableId, 'table ID'));
+    return db.runTransaction(async tx => {
+      const doc = await tx.get(ref);
+      const table = doc.data();
+      if (!doc.exists || table.status !== 'WAITING') return { ok: true, status: table?.status || 'MISSING' };
+      const players = table.players.map(entry => entry.uid === auth.uid ? { ...entry, lastSeenAt: iso(Date.now()) } : entry);
+      if (!players.some(entry => entry.uid === auth.uid)) return { ok: false, status: 'NOT_SEATED' };
+      tx.update(ref, { players, presenceCheckAt: presenceCheckAt(players) });
+      return { ok: true, status: 'WAITING' };
+    });
+  }
+
+  async function sweepStaleLobbies(now) {
+    const due = await tables.where('status', '==', 'WAITING').where('presenceCheckAt', '<=', iso(now)).limit(25).get();
+    for (const doc of due.docs) {
+      const stale = (doc.data().players || []).filter(entry => now - Date.parse(entry.lastSeenAt) > LOBBY_STALE_MS);
+      for (const entry of stale) {
+        try {
+          await leaveTable({ tableId: doc.id, lobbyOnly: true }, { uid: entry.uid });
+        } catch (error) {
+          console.error('Lobby sweep failed', doc.id, entry.uid, error);
+        }
+      }
+      await db.runTransaction(async tx => {
+        const fresh = await tx.get(doc.ref);
+        if (fresh.exists && fresh.data().status === 'WAITING') {
+          tx.update(doc.ref, { presenceCheckAt: presenceCheckAt(fresh.data().players || []) });
+        }
+      }).catch(error => console.error('Lobby sweep update failed', doc.id, error));
+    }
   }
 
   function writeGame(tx, ref, game, deck, hands, changed, now, writeDeck = true, previousSeq = 0) {
@@ -312,6 +361,15 @@ function createMultiplayer(functions, db) {
     const kind = data.action;
     const uid = auth?.uid;
     const receipt = uid && data.actionId ? ref.collection('receipts').doc(`${uid}_${checkedId(data.actionId, 'action ID')}`) : null;
+    if (!scheduled && kind === 'tick') {
+      // Every client ticks once a deadline passes; most of those calls have nothing to do.
+      const peek = (await ref.get()).data();
+      requireState(peek, 'Game not found.', 'not-found');
+      requireState(peek.players.some(player => player.uid === uid), 'You are not seated at this game.', 'permission-denied');
+      const idle = peek.schemaVersion === 2 && (peek.status === 'COMPLETED' ||
+        (peek.nextWakeAt != null && Date.parse(peek.nextWakeAt) > Date.now()));
+      if (idle) return { success: true, status: peek.status, isGameOver: peek.status === 'COMPLETED', serverNow: Date.now() };
+    }
     return db.runTransaction(async tx => {
       const doc = await tx.get(ref);
       requireState(doc.exists, 'Game not found.', 'not-found');
@@ -328,7 +386,7 @@ function createMultiplayer(functions, db) {
       if (!legacy && (kind === 'heartbeat' || kind === 'disconnect') && game.status === 'COMPLETED') {
         return { status: game.status, serverNow: now };
       }
-      if (!scheduled && !['sync', 'tick', 'heartbeat', 'disconnect'].includes(kind)) {
+      if (!scheduled && !['sync', 'tick', 'heartbeat', 'disconnect', 'leaveGame'].includes(kind)) {
         profileAllowsPlay((await tx.get(users.doc(uid))).data(), auth);
       }
       game.currentRound ??= 1;
@@ -358,8 +416,12 @@ function createMultiplayer(functions, db) {
         const profileDocs = await tx.getAll(...game.players.map(player => users.doc(player.uid)));
         const table = tableDoc?.data();
         if ((effect?.cancelled || !game.winnerPlayerId) && table?.entryType === 'COIN') {
+          // A cancelled coin match returns every entry fee, and the host's
+          // creation fee too (one ledger entry per player, so one write each).
+          const payer = table.creationPayerUid || table.hostUid;
           for (const profile of profileDocs) {
-            if (profile.exists && table.entryCoins > 0) walletChange(tx, profile, table.entryCoins,
+            const amount = (table.entryCoins || 0) + (profile.id === payer ? table.creationFee || 0 : 0);
+            if (profile.exists && amount > 0) walletChange(tx, profile, amount,
               `cancel_${ref.id}_${profile.id}`, 'GAME_REFUND', ref.id, now);
           }
         } else if (!effect?.cancelled) {
@@ -378,8 +440,14 @@ function createMultiplayer(functions, db) {
         }
         if (tableDoc?.exists && table.activeGameId === ref.id) {
           const status = effect?.cancelled && table.entryType !== 'COIN' ? 'WAITING' : 'FINISHED';
-          tx.update(tableRef, { status, activeGameId: null, updatedAt: iso(now) });
+          // Presence stamps from before the game must not get the reopened lobby swept at once.
+          const players = (table.players || []).map(({ lastSeenAt, ...entry }) => entry);
+          tx.update(tableRef, { status, activeGameId: null, updatedAt: iso(now), players, presenceCheckAt: null });
         }
+      }
+      if (scheduled && !legacy && effect?.changed == null && game.nextWakeAt && Date.parse(game.nextWakeAt) <= now) {
+        const next = wakeAt(game);
+        tx.update(ref, { nextWakeAt: next == null || Date.parse(next) <= now ? FieldValue.delete() : next });
       }
       if (legacy || effect?.changed != null) {
         const changed = new Set([...(legacy ? game.playerUids : []), ...(effect?.changed || [])]);
@@ -398,7 +466,7 @@ function createMultiplayer(functions, db) {
     gameAction: callable(gameAction),
     updatePresence: callable(async (data, auth) => {
       if (data.gameId) return gameAction({ ...data, action: data.connected === false ? 'disconnect' : 'heartbeat' }, auth);
-      // Lobby presence is represented by authenticated joins and leaves.
+      if (data.tableId) return lobbyPresence(data, auth);
       return { ok: true };
     }),
   };
@@ -412,7 +480,20 @@ function createMultiplayer(functions, db) {
   handlers.advanceExpiredGames = functions.pubsub.schedule('every 1 minutes').onRun(async () => {
     const due = await games.where('nextWakeAt', '<=', iso(Date.now())).orderBy('nextWakeAt').limit(200).get();
     const outcomes = await Promise.allSettled(due.docs.map(doc => gameAction({ gameId: doc.id, action: 'tick' }, null, true)));
-    for (const outcome of outcomes) if (outcome.status === 'rejected') console.error('Game deadline update failed', outcome.reason);
+    await Promise.all(outcomes.map(async (outcome, index) => {
+      if (outcome.status !== 'rejected') return;
+      console.error('Game deadline update failed', due.docs[index].id, outcome.reason);
+      // Push a failing game back so it cannot block the head of the queue every minute.
+      const seen = due.docs[index].data().nextWakeAt;
+      await db.runTransaction(async tx => {
+        const fresh = await tx.get(due.docs[index].ref);
+        const game = fresh.data();
+        if (!fresh.exists || game.nextWakeAt !== seen) return; // a newer write already moved it
+        if (game.status === 'COMPLETED') tx.update(fresh.ref, { nextWakeAt: FieldValue.delete() });
+        else tx.update(fresh.ref, { nextWakeAt: iso(Date.now() + 5 * 60 * 1000), tickFailures: FieldValue.increment(1) });
+      }).catch(error => console.error('Could not back off game', due.docs[index].id, error));
+    }));
+    await sweepStaleLobbies(Date.now());
   });
   return handlers;
 }

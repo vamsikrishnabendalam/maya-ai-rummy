@@ -1,11 +1,14 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:url_launcher/url_launcher.dart';
+import '../../../../core/ads/ads_service.dart';
 import '../../../../core/theme/app_colors.dart';
-import 'google_sign_in_config_dialog.dart';
+import '../../../../core/widgets/sign_in_error.dart';
 import '../../providers/home_provider.dart';
 import '../../../auth/providers/auth_provider.dart';
 import '../../../auth/presentation/widgets/profile_setup_modal.dart';
 import 'profile_modal.dart';
+import '../../../premium/premium_tile.dart';
 
 /// Modal for generic application settings (Account, Sign-in, Audio, Need Help, App Info)
 class AppSettingsModal extends ConsumerWidget {
@@ -16,6 +19,33 @@ class AppSettingsModal extends ConsumerWidget {
       context: context,
       barrierColor: Colors.black87,
       builder: (ctx) => const AppSettingsModal(),
+    );
+  }
+
+  static const privacyPolicyUrl = 'https://mayarummy.cwards.com/privacy.html';
+
+  Widget _linkTile({required IconData icon, required String title, required VoidCallback onTap}) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(12),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        decoration: BoxDecoration(
+          color: const Color(0xFF0F2342),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: Colors.white12),
+        ),
+        child: Row(
+          children: [
+            Icon(icon, color: AppColors.textMuted, size: 18),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(title, style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w600)),
+            ),
+            const Icon(Icons.open_in_new_rounded, color: AppColors.textMuted, size: 14),
+          ],
+        ),
+      ),
     );
   }
 
@@ -202,6 +232,8 @@ class AppSettingsModal extends ConsumerWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
+                    const PremiumTile(),
+                    const SizedBox(height: 20),
                     // Section 1: Account & Profile
                     const Text(
                       'ACCOUNT PROFILE',
@@ -318,18 +350,7 @@ class AppSettingsModal extends ConsumerWidget {
                                         }
                                       } catch (e) {
                                         if (context.mounted) {
-                                          if (e.toString().contains('10') ||
-                                              e.toString().contains('DEVELOPER_ERROR') ||
-                                              e.toString().contains('sign_in_failed')) {
-                                            GoogleSignInConfigDialog.show(context);
-                                          } else {
-                                            ScaffoldMessenger.of(context).showSnackBar(
-                                              SnackBar(
-                                                content: Text('Sign in notice: $e'),
-                                                backgroundColor: Colors.redAccent,
-                                              ),
-                                            );
-                                          }
+                                          showSignInError(context, e);
                                         }
                                       }
                                     },
@@ -484,6 +505,26 @@ class AppSettingsModal extends ConsumerWidget {
                         ),
                       ),
                     ),
+                    const SizedBox(height: 10),
+                    _linkTile(
+                      icon: Icons.privacy_tip_outlined,
+                      title: 'Privacy Policy',
+                      onTap: () => launchUrl(Uri.parse(privacyPolicyUrl), mode: LaunchMode.externalApplication),
+                    ),
+                    // Required by Google's consent rules wherever the consent form applies (EEA/UK).
+                    ValueListenableBuilder<bool>(
+                      valueListenable: AdsService.instance.privacyOptionsRequired,
+                      builder: (context, required, _) => !required
+                          ? const SizedBox.shrink()
+                          : Padding(
+                              padding: const EdgeInsets.only(top: 10),
+                              child: _linkTile(
+                                icon: Icons.ads_click_rounded,
+                                title: 'Ad privacy choices',
+                                onTap: AdsService.instance.showPrivacyOptions,
+                              ),
+                            ),
+                    ),
                     const SizedBox(height: 20),
 
                     // Section 4: Fair Play & About
@@ -513,7 +554,7 @@ class AppSettingsModal extends ConsumerWidget {
                           ),
                           SizedBox(height: 4),
                           Text(
-                            'Fisher-Yates cryptographically secure shuffle • Anti-collusion multiplayer monitoring • Virtual coins only.',
+                            'Fisher-Yates cryptographically secure shuffle • Virtual coins only: they have no real-money value and cannot be cashed out.',
                             style: TextStyle(color: AppColors.textMuted, fontSize: 10, height: 1.3),
                           ),
                           SizedBox(height: 6),

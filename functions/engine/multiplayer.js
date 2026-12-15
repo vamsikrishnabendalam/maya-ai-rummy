@@ -42,8 +42,13 @@ function append(game, now, type, description, playerId, card) {
   game.actionLog = [...log.slice(-511), record];
 }
 
+// Tables with "no limit" (turnTimerSeconds 0) still get a hidden server cap, so an idle but
+// connected player cannot freeze the match forever. The UI keeps showing "no limit".
+const NO_LIMIT_TURN_CAP_SECONDS = 120;
+
 function deadline(game, now) {
-  return game.turnTimerSeconds > 0 ? iso(now + (game.turnTimerSeconds + 5) * 1000) : null;
+  const seconds = game.turnTimerSeconds > 0 ? game.turnTimerSeconds + 5 : NO_LIMIT_TURN_CAP_SECONDS;
+  return iso(now + seconds * 1000);
 }
 
 function wakeAt(game) {
@@ -199,6 +204,37 @@ function settleRound(game, deck, hands, winner, now) {
     complete ? 'Match finished.' : `Round ${game.currentRound} finished. Next deal in 6 seconds.`);
 }
 
+// A coin match counts as "untouched" only in the first seconds after the deal, before any
+// draw: long enough to cover a lobby leave racing the start, too short to use as a free redeal.
+const UNTOUCHED_WINDOW_MS = 10_000;
+function untouched(game, now) {
+  return game.status === 'IN_PROGRESS' && game.currentRound === 1 && game.turnNumber === 0 &&
+    game.phase === 'DRAW_PHASE' && now - timestamp(game.startedAt || game.createdAt) <= UNTOUCHED_WINDOW_MS;
+}
+
+function cancelMatch(game, now, uid, description) {
+  game.status = 'COMPLETED';
+  game.endedAt = iso(now);
+  game.turnDeadline = game.declarationDeadline = game.nextRoundStartTime = null;
+  game.winnerPlayerId = null;
+  game.declaringPlayerId = game.declaringPlayerName = null;
+  game.finalResults = game.players.map(entry => result(entry, 0, null));
+  for (const entry of game.players) entry.score = 0;
+  append(game, now, 'HOST_ENDED_GAME', description, uid);
+  return { changed: [], cancelled: true };
+}
+
+// Takes a player out of the match: their extra card goes back to the open pile, they are
+// eliminated for the round and never dealt in again (forfeited).
+function forfeitPlayer(game, deck, hands, target, now, description) {
+  const isCurrent = game.status === 'IN_PROGRESS' && game.currentTurnPlayerId === target.uid;
+  const changed = isCurrent && removeExtraCard(game, hands[target.uid], jokerFor(game, deck, target.uid)) ? [target.uid] : [];
+  target.cardCount = hands[target.uid].cards.length;
+  Object.assign(target, { status: 'ELIMINATED', roundPenalty: game.maxPenalty, forfeited: true });
+  append(game, now, 'PLAYER_ELIMINATED', description, target.uid);
+  return { changed, isCurrent };
+}
+
 function removeExtraCard(game, hand, joker) {
   if (hand.cards.length <= 13) return false;
   const allowed = hand.cards.filter(card => card !== game.cardDrawnFromOpenThisTurn);
@@ -254,6 +290,60 @@ function tick(game, deck, hands, now) {
   return changed;
 }
 
+function finishMatch(game, now, winner) {
+  game.status = 'COMPLETED';
+  game.winnerPlayerId = winner?.uid || null;
+  game.endedAt = iso(now);
+  game.turnDeadline = game.declarationDeadline = game.nextRoundStartTime = null;
+  game.finalResults = game.players.map(entry => result(entry, entry.score, winner?.uid));
+  append(game, now, 'GAME_COMPLETED', 'Match finished.');
+}
+
+// A player quits a running match. Unlike a host removal, this may hand the match to the last
+// opponent: that player did not cause it.
+function leaveGame(game, deck, hands, player, now) {
+  const description = `${player.displayName} left the match.`;
+  if (player.status !== 'ACTIVE' && game.status !== 'ROUND_OVER') {
+    // Already dropped / wrong show / eliminated this round: keep that penalty, just never deal them in again.
+    player.forfeited = true;
+    append(game, now, 'PLAYER_ELIMINATED', description, player.uid);
+    return { changed: [] };
+  }
+  if (game.status === 'IN_PROGRESS') {
+    const { changed, isCurrent } = forfeitPlayer(game, deck, hands, player, now, description);
+    const survivors = active(game.players);
+    if (survivors.length <= 1 && game.entryType === 'COIN' && untouched(game, now)) {
+      // Usually a lobby "leave" racing the host's start: nobody has played, so refund everyone.
+      return { ...cancelMatch(game, now, player.uid, `${player.displayName} left before the first move, so the match was cancelled.`), changed };
+    }
+    if (survivors.length <= 1) settleRound(game, deck, hands, survivors[0], now);
+    else if (isCurrent) advance(game, player, now);
+    return { changed };
+  }
+  if (game.status === 'DECLARING') {
+    if (player.uid === game.declaringPlayerId) {
+      // The declaration stands; the leaver is simply not dealt into later rounds.
+      player.forfeited = true;
+      append(game, now, 'PLAYER_ELIMINATED', description, player.uid);
+      return { changed: [] };
+    }
+    const submitted = game.submittedPlayerUids.includes(player.uid);
+    if (!submitted) Object.assign(player, { status: 'ELIMINATED', roundPenalty: game.maxPenalty });
+    player.forfeited = true;
+    append(game, now, 'PLAYER_ELIMINATED', description, player.uid);
+    if (active(game.players).every(entry => game.submittedPlayerUids.includes(entry.uid))) {
+      settleRound(game, deck, hands, game.players.find(entry => entry.uid === game.declaringPlayerId), now);
+    }
+    return { changed: [] };
+  }
+  // ROUND_OVER: scores are settled; drop the leaver from the next deals.
+  Object.assign(player, { status: 'ELIMINATED', forfeited: true });
+  append(game, now, 'PLAYER_ELIMINATED', description, player.uid);
+  const remaining = game.players.filter(entry => entry.status !== 'ELIMINATED');
+  if (remaining.length < 2) finishMatch(game, now, remaining[0]);
+  return { changed: [] };
+}
+
 function play(game, deck, hands, uid, action, input, now) {
   const player = game.players.find(entry => entry.uid === uid);
   requireState(player, 'You are not seated at this game.', 'permission-denied');
@@ -302,30 +392,35 @@ function play(game, deck, hands, uid, action, input, now) {
   if (action === 'endGameByHost' || action === 'removePlayerByHost') {
     requireState(player.isHost, 'Only the host can do this.', 'permission-denied');
     if (game.status === 'COMPLETED') return null;
+    const coin = game.entryType === 'COIN';
     if (action === 'endGameByHost') {
-      game.status = 'COMPLETED';
-      game.endedAt = iso(now);
-      game.turnDeadline = game.declarationDeadline = game.nextRoundStartTime = null;
-      game.winnerPlayerId = null;
-      game.declaringPlayerId = game.declaringPlayerName = null;
-      game.finalResults = game.players.map(entry => result(entry, 0, null));
-      for (const entry of game.players) entry.score = 0;
-      append(game, now, 'HOST_ENDED_GAME', 'The host cancelled the match.', uid);
-      return { changed: [], cancelled: true };
+      // A coin match can only be cancelled before anyone has played, so a losing host
+      // cannot wipe out a winner's prize with refunds.
+      requireState(!coin || untouched(game, now), 'A coin match can only be cancelled before the first move.');
+      return cancelMatch(game, now, uid, 'The host cancelled the match.');
     }
     requireState(game.status === 'IN_PROGRESS', 'Players can be removed between actions in an active round.');
+    requireState(!player.forfeited && player.status !== 'ELIMINATED', 'You are no longer in this match.');
+    // In a coin match the host cannot remove anyone once play has started: idle or vanished
+    // players are already handled by the turn timer, the 3-miss rule and the connection lease.
+    requireState(!coin || untouched(game, now), 'Players cannot be removed from a coin match once play has started.');
     const target = game.players.find(entry => entry.uid === input.targetUid);
     requireState(target && target.uid !== uid, 'Select another seated player.', 'invalid-argument');
     if (target.forfeited) return null;
-    const isCurrent = game.currentTurnPlayerId === target.uid;
-    const changed = isCurrent && removeExtraCard(game, hands[target.uid], jokerFor(game, deck, target.uid)) ? [target.uid] : [];
-    target.cardCount = hands[target.uid].cards.length;
-    Object.assign(target, { status: 'ELIMINATED', roundPenalty: game.maxPenalty, forfeited: true });
-    append(game, now, 'PLAYER_ELIMINATED', `${target.displayName} was removed by the host.`, target.uid);
+    const { changed, isCurrent } = forfeitPlayer(game, deck, hands, target, now, `${target.displayName} was removed by the host.`);
     const survivors = active(game.players);
+    if (survivors.length <= 1 && coin) {
+      // The host must not win the pot by removing the last opponent: cancel and refund everyone.
+      const cancelled = cancelMatch(game, now, uid, 'The host removed the last opponent, so the match was cancelled.');
+      return { ...cancelled, changed };
+    }
     if (survivors.length <= 1) settleRound(game, deck, hands, survivors[0], now);
     else if (isCurrent) advance(game, target, now);
     return { changed };
+  }
+  if (action === 'leaveGame') {
+    if (game.status === 'COMPLETED' || player.forfeited) return null;
+    return leaveGame(game, deck, hands, player, now);
   }
 
   requireState(game.status === 'IN_PROGRESS' && player.status === 'ACTIVE', 'This round is not active.');

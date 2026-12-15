@@ -1951,6 +1951,78 @@ class _PlayerProgressionDialogState extends State<_PlayerProgressionDialog> with
     }
   }
 
+  Future<void> _setPremium(int days) async {
+    final reasonCtrl = TextEditingController(text: days == 0 ? 'Admin removed Premium' : 'Admin Premium grant');
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF0F1E36),
+        title: Text(days == 0 ? 'Remove Premium from ${_user.displayName}?' : 'Give ${_user.displayName} $days days of Premium?',
+            style: const TextStyle(color: Colors.white, fontSize: 16)),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (_user.premium.source == 'PLAY' && _user.isPremium)
+              const Padding(
+                padding: EdgeInsets.only(bottom: 10),
+                child: Text('This player pays through Google Play. Changing it here does not cancel or refund the '
+                    'subscription; Google\'s next renewal notice will set it again.',
+                    style: TextStyle(color: Colors.orangeAccent, fontSize: 12)),
+              ),
+            TextField(
+              controller: reasonCtrl,
+              style: const TextStyle(color: Colors.white),
+              decoration: const InputDecoration(
+                labelText: 'Mandatory Audit Reason',
+                labelStyle: TextStyle(color: AppColors.textMuted),
+                filled: true,
+                fillColor: Color(0xFF081220),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: AppColors.accent, foregroundColor: Colors.black),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(days == 0 ? 'Remove' : 'Grant', style: const TextStyle(fontWeight: FontWeight.bold)),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    setState(() => _isActionRunning = true);
+    try {
+      await widget.adminService.setPlayerPremium(
+        targetUid: _user.uid,
+        days: days,
+        reason: reasonCtrl.text.trim().isEmpty ? 'Admin Premium change' : reasonCtrl.text.trim(),
+      );
+      final updatedUsers = await widget.adminService.searchUsers(_user.uid);
+      if (updatedUsers.isNotEmpty && mounted) {
+        setState(() {
+          _user = updatedUsers.first;
+          _statusMessage = days == 0 ? 'Premium removed.' : 'Premium granted for $days days.';
+        });
+      }
+      widget.onUserUpdated();
+    } catch (e) {
+      if (mounted) setState(() => _statusMessage = 'Error changing Premium: $e');
+    } finally {
+      if (mounted) setState(() => _isActionRunning = false);
+    }
+  }
+
+  String get _premiumSummary {
+    final p = _user.premium;
+    if (!_user.isPremium) return 'Not Premium';
+    final until = p.expiresAt == null ? '' : ' until ${p.expiresAt!.toLocal().toString().substring(0, 10)}';
+    final via = p.source == 'PLAY' ? 'Google Play${p.autoRenew ? ', auto-renewing' : ', cancelled'}' : 'granted by admin';
+    return 'Premium ($via)$until';
+  }
+
   Future<void> _showCustomXPDialog() async {
     final amountCtrl = TextEditingController();
     final reasonCtrl = TextEditingController(text: 'Admin manual XP adjustment');
@@ -2276,6 +2348,38 @@ class _PlayerProgressionDialogState extends State<_PlayerProgressionDialog> with
                               label: const Text('Custom XP'),
                               onPressed: _showCustomXPDialog,
                             ),
+                          ],
+                        ),
+                        const SizedBox(height: 20),
+
+                        // Premium (ad-free subscription)
+                        const Text('PREMIUM', style: TextStyle(color: AppColors.textPrimary, fontSize: 12, fontWeight: FontWeight.bold, letterSpacing: 0.8)),
+                        const SizedBox(height: 6),
+                        Text(_premiumSummary, style: const TextStyle(color: Colors.white70, fontSize: 12)),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            ElevatedButton.icon(
+                              style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF142E54), foregroundColor: Colors.white),
+                              icon: const Icon(Icons.workspace_premium_rounded, size: 16),
+                              label: const Text('+30 days'),
+                              onPressed: _isActionRunning ? null : () => _setPremium(30),
+                            ),
+                            ElevatedButton.icon(
+                              style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF142E54), foregroundColor: Colors.white),
+                              icon: const Icon(Icons.workspace_premium_rounded, size: 16),
+                              label: const Text('+365 days'),
+                              onPressed: _isActionRunning ? null : () => _setPremium(365),
+                            ),
+                            if (_user.isPremium)
+                              OutlinedButton.icon(
+                                style: OutlinedButton.styleFrom(foregroundColor: Colors.redAccent, side: const BorderSide(color: Colors.redAccent)),
+                                icon: const Icon(Icons.remove_circle_outline, size: 16),
+                                label: const Text('Remove'),
+                                onPressed: _isActionRunning ? null : () => _setPremium(0),
+                              ),
                           ],
                         ),
                         const SizedBox(height: 20),

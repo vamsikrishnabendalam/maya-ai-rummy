@@ -83,6 +83,22 @@ service cloud.firestore {
       }
     }
 
+    // Players report problems (e.g. a lost connection) from the app. Create
+    // only, own uid, bounded size; only admins read them.
+    match /problemReports/{reportId} {
+      allow create: if signedIn() &&
+        request.resource.data.uid == request.auth.uid &&
+        request.resource.data.keys().hasOnly(['uid', 'kind', 'message', 'details', 'gameId', 'platform', 'appVersion', 'createdAt']) &&
+        request.resource.data.kind is string && request.resource.data.kind.size() <= 40 &&
+        request.resource.data.message is string && request.resource.data.message.size() <= 1000 &&
+        request.resource.data.details is string && request.resource.data.details.size() <= 4000 &&
+        request.resource.data.get('gameId', '') is string && request.resource.data.get('gameId', '').size() <= 128 &&
+        request.resource.data.get('platform', '') is string && request.resource.data.get('platform', '').size() <= 40 &&
+        request.resource.data.get('appVersion', '') is string && request.resource.data.get('appVersion', '').size() <= 40 &&
+        request.resource.data.createdAt == request.time;
+      allow read: if isAdmin();
+    }
+
     match /playerStats/{uid} {
       allow read: if isOwner(uid) || isAdmin();
     }

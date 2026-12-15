@@ -1,3 +1,6 @@
+const { createHash } = require('node:crypto');
+const { getAuth } = require('firebase-admin/auth');
+const { FieldValue } = require('firebase-admin/firestore');
 const { GameError, requireState } = require('./engine/multiplayer');
 
 // Match the level and reward policy displayed by the Flutter app.
@@ -128,6 +131,10 @@ function recordMatch(db, tx, userRef, profile, savedAchievements, game, now) {
   }, { merge: true });
 }
 
+// Deleted accounts are remembered only by a hash of their email so that deleting and
+// re-creating an account does not grant the welcome bonus again.
+const emailKey = email => createHash('sha256').update(String(email).trim().toLowerCase()).digest('hex');
+
 function createAccounts(functions, db, adminEmails) {
   const isAdmin = token => token.role === 'ADMIN' ||
     (token.email_verified === true && adminEmails.includes((token.email || '').toLowerCase()));
@@ -158,14 +165,15 @@ function createAccounts(functions, db, adminEmails) {
     requireState(name && birth && country, 'Name, date of birth and country are required.', 'invalid-argument');
     const ref = users.doc(auth.uid);
     return db.runTransaction(async tx => {
-      const profile = (await tx.get(ref)).data() || {};
+      const [snap, tombstone] = await tx.getAll(ref, db.collection('deletedAccounts').doc(emailKey(auth.token.email)));
+      const profile = snap.data() || {};
       const role = isAdmin(auth.token) ? 'ADMIN' : 'PLAYER';
       if (profile.isProfileComplete === true && profile.isGuest !== true) {
         if (profile.role !== role) tx.update(ref, { role });
         return { success: true, coins: profile.coins || 0, role, initialRewardGranted: false };
       }
       const now = Date.now();
-      const grant = !profile.initialRewardGranted && !(profile.lifetimeCoinsEarned > 0);
+      const grant = !tombstone.exists && !profile.initialRewardGranted && !(profile.lifetimeCoinsEarned > 0);
       if (grant) walletEntry(db, tx, auth.uid, profile, 5000, `signup_${auth.uid}`,
         'INITIAL_ACCOUNT_REWARD', 'welcome_bonus', now);
       Object.assign(profile, {
@@ -295,7 +303,76 @@ function createAccounts(functions, db, adminEmails) {
     }, true);
   }
 
-  return { createUserAccount, claimDailyReward, claimDailyChallenge, adminAdjustCoins, adminGrantAchievement,
+  // Google Play requires in-app account deletion. Removes the profile, stats, progress,
+  // achievements, request receipts and wallet ledger, then the Firebase Auth user.
+  // Finished game records keep only the opaque uid inside playerUids.
+  const deleteAccount = onCall(async (_, auth) => {
+    // Refuse while the player is in a running match or seated in a lobby (their entry fee and
+    // seat would be orphaned). Check, block new joins with DELETING, then check again so a join
+    // that raced the first check is still caught.
+    const assertNotPlaying = async () => {
+      const running = await db.collection('games').where('playerUids', 'array-contains', auth.uid)
+        .where('status', 'in', ['IN_PROGRESS', 'DECLARING', 'ROUND_OVER']).limit(1).get();
+      requireState(running.empty, 'Finish or leave your current match before deleting your account.');
+      const seats = await db.collectionGroup('players').where('uid', '==', auth.uid).get();
+      for (const seat of seats.docs) {
+        if (seat.data().seated === false || seat.ref.parent.parent?.parent?.id !== 'tables') continue;
+        const table = (await seat.ref.parent.parent.get()).data();
+        requireState(!['WAITING', 'PLAYING'].includes(table?.status) || !table.players?.some(entry => entry.uid === auth.uid),
+          'Leave your table before deleting your account.');
+      }
+    };
+    await assertNotPlaying();
+    const profileRef = users.doc(auth.uid);
+    const previousStatus = await db.runTransaction(async tx => {
+      const profile = await tx.get(profileRef);
+      if (!profile.exists) return null;
+      tx.update(profileRef, { accountStatus: 'DELETING' });
+      return profile.data().accountStatus ?? null;
+    });
+    const revert = () => db.runTransaction(async tx => {
+      // Undo DELETING only if nothing (e.g. an admin) changed the status since.
+      const profile = await tx.get(profileRef);
+      if (profile.exists && profile.data().accountStatus === 'DELETING') {
+        tx.update(profileRef, { accountStatus: previousStatus ?? FieldValue.delete() });
+      }
+    }).catch(error => console.error('Could not revert DELETING', auth.uid, error));
+    try {
+      await assertNotPlaying();
+    } catch (error) {
+      await revert();
+      throw error;
+    }
+    try {
+    const ledger = await db.collection('coinTransactions').where('uid', '==', auth.uid).get();
+    const writer = db.bulkWriter();
+    for (const doc of ledger.docs) writer.delete(doc.ref);
+    await writer.close();
+    await db.recursiveDelete(users.doc(auth.uid));
+    await Promise.all([
+      db.collection('playerStats').doc(auth.uid).delete(),
+      db.collection('playerProgress').doc(auth.uid).delete(),
+    ]);
+    if (typeof auth.token.email === 'string' && auth.token.email) {
+      await db.collection('deletedAccounts').doc(emailKey(auth.token.email)).set({ deletedAt: new Date().toISOString() });
+    }
+    await db.collection('adminAuditLogs').add({
+      action: 'ACCOUNT_DELETED', targetUid: auth.uid, adminUid: auth.uid,
+      reason: 'Self-service deletion', timestamp: new Date().toISOString(),
+    });
+      try {
+        await getAuth().deleteUser(auth.uid);
+      } catch (error) {
+        if (error.code !== 'auth/user-not-found') throw error;
+      }
+    } catch (error) {
+      await revert();
+      throw error;
+    }
+    return { success: true };
+  });
+
+  return { createUserAccount, claimDailyReward, deleteAccount, claimDailyChallenge, adminAdjustCoins, adminGrantAchievement,
     adminSetAccountStatus: adminProfileAction('STATUS_CHANGE'), adminGrantXP: adminProfileAction('XP_GRANT'),
     checkAdminAccess: onCall((_, auth) => ({ isAdmin: isAdmin(auth.token) })) };
 }

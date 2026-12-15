@@ -1,154 +1,93 @@
 import 'package:flutter/material.dart';
-import 'package:google_fonts/google_fonts.dart';
-import '../theme/app_colors.dart';
+import 'package:google_mobile_ads/google_mobile_ads.dart';
 
-/// Non-intrusive Google Ad placement widget designed for free spaces
-/// around the 16:9 Maya AI Rummy stadium table.
+import '../ads/ads_service.dart';
+
+/// A standard 320x50 AdMob banner for menu screens (home, lobby).
 ///
-/// Features:
-/// - Unobtrusive slim footprint that never overlaps or blocks game actions.
-/// - AdSense publisher client: ca-pub-9175194985468127.
-/// - Dark luxury styling matching the table aesthetic.
-class GoogleAdBanner extends StatelessWidget {
-  final double? height;
-  final double? width;
-  final bool isVertical;
+/// Never place this on the game table: banners near cards draw accidental
+/// taps, which AdMob treats as invalid traffic. Once ads may be requested it
+/// reserves its slot (with clearance from neighbouring buttons) before the ad
+/// arrives, so the layout never jumps under the user's finger. Takes no space
+/// on web, before consent is resolved, or when ads can't be shown.
+class GoogleAdBanner extends StatefulWidget {
+  const GoogleAdBanner({super.key});
 
-  const GoogleAdBanner({
-    super.key,
-    this.height,
-    this.width,
-    this.isVertical = false,
-  });
+  @override
+  State<GoogleAdBanner> createState() => _GoogleAdBannerState();
+}
 
-  const GoogleAdBanner.vertical({
-    super.key,
-    this.height,
-    this.width = 90.0,
-  }) : isVertical = true;
+class _GoogleAdBannerState extends State<GoogleAdBanner> {
+  BannerAd? _ad;
+  bool _loaded = false;
+
+  @override
+  void initState() {
+    super.initState();
+    AdsService.instance.ready.addListener(_onReadyChanged);
+    AdsService.instance.premium.addListener(_onReadyChanged);
+    _load();
+  }
+
+  bool _failed = false;
+
+  void _onReadyChanged() {
+    final ad = _ad;
+    if (AdsService.instance.premium.value && ad != null) {
+      // Went premium while the banner was up: take it off screen first,
+      // then dispose it once the AdWidget is gone.
+      _ad = null;
+      _loaded = false;
+      WidgetsBinding.instance.addPostFrameCallback((_) => ad.dispose());
+    }
+    if (mounted) setState(() {}); // reserve or release the slot
+    _load();
+  }
+
+  void _load() {
+    if (!AdsService.instance.adsAllowed || _ad != null || _failed) return;
+    _ad = BannerAd(
+      adUnitId: AdsService.bannerUnitId,
+      size: AdSize.banner,
+      request: const AdRequest(),
+      listener: BannerAdListener(
+        onAdLoaded: (_) {
+          if (mounted) setState(() => _loaded = true);
+        },
+        onAdFailedToLoad: (ad, error) {
+          debugPrint('[Ads] Banner failed to load: ${error.message}');
+          ad.dispose();
+          _ad = null;
+          if (mounted) setState(() => _failed = true);
+        },
+      ),
+    )..load();
+  }
+
+  @override
+  void dispose() {
+    AdsService.instance.ready.removeListener(_onReadyChanged);
+    AdsService.instance.premium.removeListener(_onReadyChanged);
+    _ad?.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
-    if (isVertical) {
-      return Container(
-        width: width ?? 90.0,
-        height: height,
-        margin: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
-        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
-        decoration: BoxDecoration(
-          color: AppColors.surfaceContainerLowest.withValues(alpha: 0.85),
-          borderRadius: BorderRadius.circular(10),
-          border: Border.all(
-            color: AppColors.outlineVariant.withValues(alpha: 0.25),
-            width: 0.8,
-          ),
-        ),
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-              decoration: BoxDecoration(
-                color: AppColors.surfaceContainerHighest,
-                borderRadius: BorderRadius.circular(4),
-                border: Border.all(
-                  color: AppColors.outline.withValues(alpha: 0.4),
-                  width: 0.6,
-                ),
-              ),
-              child: Text(
-                'AD',
-                style: GoogleFonts.outfit(
-                  fontSize: 8.5,
-                  fontWeight: FontWeight.w800,
-                  color: AppColors.onSurfaceVariant,
-                  letterSpacing: 0.8,
-                ),
-              ),
-            ),
-            const SizedBox(height: 8),
-            Icon(
-              Icons.campaign_outlined,
-              size: 20,
-              color: AppColors.primary.withValues(alpha: 0.7),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              'Google Ads\nca-pub-9175194985468127',
-              textAlign: TextAlign.center,
-              style: GoogleFonts.plusJakartaSans(
-                fontSize: 8,
-                color: AppColors.onSurfaceVariant.withValues(alpha: 0.6),
-                fontWeight: FontWeight.w500,
-                height: 1.2,
-              ),
-            ),
-          ],
-        ),
-      );
+    final ad = _ad;
+    if (!AdsService.supported || !AdsService.instance.adsAllowed || _failed) {
+      return const SizedBox.shrink();
     }
-
-    return Container(
-      width: width,
-      height: height ?? 36.0,
-      margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-      decoration: BoxDecoration(
-        color: AppColors.surfaceContainerLowest.withValues(alpha: 0.85),
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(
-          color: AppColors.outlineVariant.withValues(alpha: 0.25),
-          width: 0.8,
+    // 8 px above and 12 px below keep the banner clear of tappable controls.
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: const EdgeInsets.only(top: 8, bottom: 12),
+        child: SizedBox(
+          width: AdSize.banner.width.toDouble(),
+          height: AdSize.banner.height.toDouble(),
+          child: (_loaded && ad != null) ? AdWidget(ad: ad) : null,
         ),
-      ),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          // Discreet Ad Badge
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
-            decoration: BoxDecoration(
-              color: AppColors.surfaceContainerHighest,
-              borderRadius: BorderRadius.circular(4),
-              border: Border.all(
-                color: AppColors.outline.withValues(alpha: 0.4),
-                width: 0.6,
-              ),
-            ),
-            child: Text(
-              'AD',
-              style: GoogleFonts.outfit(
-                fontSize: 8.5,
-                fontWeight: FontWeight.w800,
-                color: AppColors.onSurfaceVariant,
-                letterSpacing: 0.8,
-              ),
-            ),
-          ),
-          const SizedBox(width: 8),
-
-          // Sponsored text / Google Ads placeholder
-          Flexible(
-            child: Text(
-              'Google Ads • Play responsibly | 18+ Only | Fast & Fair Rummy Action',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: GoogleFonts.plusJakartaSans(
-                fontSize: 9.5,
-                color: AppColors.onSurfaceVariant.withValues(alpha: 0.8),
-                fontWeight: FontWeight.w500,
-              ),
-            ),
-          ),
-          const SizedBox(width: 8),
-
-          // Google Ad badge icon
-          Icon(
-            Icons.info_outline_rounded,
-            size: 13,
-            color: AppColors.outline.withValues(alpha: 0.6),
-          ),
-        ],
       ),
     );
   }

@@ -70,6 +70,7 @@ void main() {
       addTearDown(container.dispose);
 
       final notifier = container.read(gameTableProvider.notifier);
+      notifier.startNewGame(); // the table screen deals; providers no longer auto-deal
       await Future.delayed(const Duration(milliseconds: 50));
       notifier.setJokerMode('CLOSED');
 

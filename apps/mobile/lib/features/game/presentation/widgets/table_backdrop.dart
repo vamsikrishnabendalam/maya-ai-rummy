@@ -1,3 +1,5 @@
+import 'dart:ui' show ImageFilter;
+
 import 'package:flutter/material.dart';
 
 import '../../../../core/utils/responsive.dart';
@@ -33,6 +35,28 @@ class TableBackdrop extends StatelessWidget {
             const ColoredBox(color: Color(0xFF102822)),
       ),
     );
+
+    // Multiplayer tables paint the crisp table art inside their scaled
+    // canvas (MultiplayerTableArt), so chairs and seated avatars share one
+    // coordinate system. Behind it we only fill the margins with a soft,
+    // darkened copy so wide and tall screens have no hard bars.
+    if (players != null) {
+      return Stack(
+        fit: StackFit.expand,
+        children: [
+          RepaintBoundary(
+            child: ColoredBox(
+              color: isClassic ? const Color(0xFF101B18) : const Color(0xFF120A06),
+              child: ImageFiltered(
+                imageFilter: ImageFilter.blur(sigmaX: 24, sigmaY: 24),
+                child: Opacity(opacity: 0.55, child: image),
+              ),
+            ),
+          ),
+          child,
+        ],
+      );
+    }
 
     return Stack(
       fit: StackFit.expand,

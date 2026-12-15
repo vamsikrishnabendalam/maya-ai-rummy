@@ -39,7 +39,7 @@ class CardBackWidget extends StatelessWidget {
           child: ClipRRect(
             borderRadius: BorderRadius.circular(7.5),
             child: Image.asset(
-              'assets/cards/card_back.png',
+              'assets/cards/card_back.webp',
               fit: BoxFit.fill,
               filterQuality: FilterQuality.high,
               errorBuilder: (context, error, stackTrace) {

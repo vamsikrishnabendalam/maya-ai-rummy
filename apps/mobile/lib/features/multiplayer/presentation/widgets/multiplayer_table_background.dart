@@ -1,4 +1,6 @@
 import 'package:flutter/material.dart';
+import '../../../../core/utils/responsive.dart';
+import '../../../../core/widgets/table_asset_gate.dart';
 import '../../../game/presentation/widgets/table_backdrop.dart';
 import '../../../game/providers/table_theme_provider.dart';
 
@@ -21,6 +23,15 @@ class MultiplayerTableBackground extends StatelessWidget {
   }) => theme.backdrop(players: maxPlayers, mobileLandscape: isMobileLandscape);
 
   @override
-  Widget build(BuildContext context) =>
-      TableBackdrop(theme: theme, players: maxPlayers, child: child);
+  Widget build(BuildContext context) => TableAssetGate(
+        images: [
+          ...kCardImageAssets,
+          assetForMaxPlayers(
+            maxPlayers,
+            theme: theme,
+            isMobileLandscape: Responsive.isMobileLandscape(context),
+          ),
+        ],
+        child: TableBackdrop(theme: theme, players: maxPlayers, child: child),
+      );
 }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart' hide Card;
@@ -22,6 +23,7 @@ import '../../models/card_group.dart';
 import '../../providers/game_provider.dart';
 
 import '../../providers/game_ui_provider.dart';
+import '../../../../core/widgets/turn_banner.dart';
 
 import '../widgets/game_table_background.dart';
 import '../widgets/table_theme_picker.dart';
@@ -54,6 +56,7 @@ import '../widgets/royal_life_checklist_bar.dart';
 import '../widgets/secret_joker_reveal_overlay.dart';
 
 import '../../../../core/utils/responsive.dart';
+import '../../../../core/ads/ads_service.dart';
 
 /// The main game table screen — assembles all gameplay, manual discard,
 
@@ -61,8 +64,56 @@ import '../../../../core/utils/responsive.dart';
 
 /// with full Mobile Landscape and Portrait responsive support.
 
-class GameTableScreen extends ConsumerWidget {
-  const GameTableScreen({Key? key}) : super(key: key);
+class GameTableScreen extends ConsumerStatefulWidget {
+  const GameTableScreen({super.key});
+
+  @override
+  ConsumerState<GameTableScreen> createState() => _GameTableScreenState();
+}
+
+/// Owns the Maya session lifetime: deals when the table opens without a live
+/// game, and suspends the clock and Maya when the table closes (exit button,
+/// system back or route replacement), so nothing keeps playing unseen.
+class _GameTableScreenState extends ConsumerState<GameTableScreen> {
+  late final GameTableNotifier _game;
+  late final GameUINotifier _ui;
+  late final int _owner;
+
+  @override
+  void initState() {
+    super.initState();
+    _game = ref.read(gameTableProvider.notifier);
+    _ui = ref.read(gameUIProvider.notifier);
+    _owner = _game.attachScreen();
+    if (_game.needsDeal) {
+      Future.microtask(() {
+        if (mounted && _game.needsDeal) _game.startNewGame();
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    // No-op if a newer table screen has already taken over the game.
+    final stillOwner = _game.isScreenOwner(_owner);
+    _game.suspend(owner: _owner);
+    // Clear Maya's animations and overlays so they can't show elsewhere.
+    Future.microtask(() {
+      try {
+        if (stillOwner && _game.isScreenOwner(_owner)) _ui.resetUI();
+      } catch (_) {
+        // Provider already disposed (app shutting down or test teardown).
+      }
+    });
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => const _GameTableView();
+}
+
+class _GameTableView extends ConsumerWidget {
+  const _GameTableView();
 
   static String _formatCoins(int amount) {
     return amount.toString().replaceAllMapped(
@@ -111,6 +162,62 @@ class GameTableScreen extends ConsumerWidget {
     }
 
     return 'Play your hand!';
+  }
+
+  /// The big, real-pixel "whose turn" banner (see TurnBanner).
+  Widget _buildMayaTurnBanner(
+    BuildContext context,
+    WidgetRef ref, {
+    required String toastMessage,
+    double scale = 1.0,
+  }) {
+    final tableState = ref.watch(gameTableProvider);
+    final notifier = ref.read(gameTableProvider.notifier);
+    final TurnBannerState bannerState;
+    final String headline;
+    String hint;
+    VoidCallback? onTap;
+    if (notifier.isGameComplete) {
+      bannerState = TurnBannerState.idle;
+      headline = tableState.isTournamentOver ? 'MATCH OVER' : 'ROUND OVER';
+      hint = tableState.isTournamentOver
+          ? 'Tap to see the result'
+          : 'Tap Next Deal to continue';
+      // Always go through the result flow (dialog, then New Tournament),
+      // never straight to a reset that hides the final result.
+      onTap = () => _checkTournamentStatus(context, ref);
+    } else if (tableState.isAwaitingHumanDeclarationShow) {
+      bannerState = TurnBannerState.alert;
+      headline = 'MAYA DECLARED';
+      hint = 'Tap to see her melds, then declare yours';
+      onTap = () => _showOpponentDeclarationModal(context, ref);
+    } else if (!notifier.isHumanTurn) {
+      bannerState = TurnBannerState.opponent;
+      headline = "MAYA'S TURN";
+      hint = 'Maya is thinking…';
+    } else {
+      bannerState = TurnBannerState.mine;
+      headline = 'YOUR TURN';
+      // Short hints so they fit next to the headline on small phones.
+      if (notifier.isDrawPhase) {
+        hint = 'Draw from Closed Deck or Open Pile';
+      } else if (tableState.selectedCard != null &&
+          notifier.remainingCardsFormValidDeclaration) {
+        hint = 'Valid show! Tap Declare';
+      } else if (tableState.selectedCard != null) {
+        hint = 'Tap Discard, or Finish to declare';
+      } else {
+        hint = 'Pick 1 card to discard';
+      }
+    }
+    return TurnBanner(
+      headline: headline,
+      hint: hint,
+      state: bannerState,
+      secondsLeft: tableState.turnSecondsRemaining,
+      onTap: onTap,
+      scale: scale,
+    );
   }
 
   Widget _buildToastPill(String message,
@@ -175,6 +282,12 @@ class GameTableScreen extends ConsumerWidget {
     final notifier = ref.read(gameTableProvider.notifier);
     final uiState = ref.watch(gameUIProvider);
 
+    // Any dialog or menu pushed over the table pauses the turn clock.
+    final tableCovered = !(ModalRoute.of(context)?.isCurrent ?? true);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      notifier.setTurnTimerPaused(tableCovered);
+    });
+
     final gameState = tableState.gameState;
 
     final cardGroups = tableState.cardGroups;
@@ -198,9 +311,7 @@ class GameTableScreen extends ConsumerWidget {
         ? tableState.gameSettings.firstDropPenalty
         : tableState.gameSettings.middleDropPenalty;
 
-    final canDrop = isHumanTurn &&
-        !isGameComplete &&
-        !tableState.isAwaitingHumanDeclarationShow;
+    final canDrop = notifier.canHumanDrop && !isGameComplete;
 
     final canDiscard = notifier.canDiscard;
 
@@ -658,6 +769,85 @@ class GameTableScreen extends ConsumerWidget {
         ? 0
         : tableState.currentScore;
 
+    final canvas = _buildMobileLandscapeCanvas(
+      context,
+      ref,
+      tableState: tableState,
+      notifier: notifier,
+      uiState: uiState,
+      gameState: gameState,
+      modeLabel: modeLabel,
+      displayScore: displayScore,
+      toastMessage: toastMessage,
+      isHumanTurn: isHumanTurn,
+      isDrawPhase: isDrawPhase,
+      isDiscardPhase: isDiscardPhase,
+      isGameComplete: isGameComplete,
+      isTournamentOver: isTournamentOver,
+      wildJoker: wildJoker,
+      canDrop: canDrop,
+      dropPenalty: dropPenalty,
+      canDiscard: canDiscard,
+      canDeclare: canDeclare,
+      cardGroups: cardGroups,
+      nextDealNumber: nextDealNumber,
+    );
+
+    // The banner lives in real screen pixels over the top gap of the scaled
+    // 1024x491 canvas, between the left status box and the Declare/Menu
+    // buttons, so its text stays readable however small the phone is.
+    // SafeArea keeps a landscape camera cutout off the side buttons.
+    return SafeArea(
+      top: false,
+      bottom: false,
+      child: LayoutBuilder(builder: (context, box) {
+      final sc = (box.maxWidth / 1024.0) < (box.maxHeight / 491.0)
+          ? box.maxWidth / 1024.0
+          : box.maxHeight / 491.0;
+      final offX = (box.maxWidth - 1024.0 * sc) / 2;
+      final offY = (box.maxHeight - 491.0 * sc) / 2;
+      return Stack(
+        children: [
+          Positioned.fill(child: canvas),
+          Positioned(
+            left: offX + 172 * sc,
+            width: 600 * sc,
+            // Uses the letterbox band on short phones so it clears Maya's badge.
+            top: (offY - 24 + 4 * sc).clamp(2.0, double.infinity),
+            child: Center(
+              child: _buildMayaTurnBanner(context, ref,
+                  toastMessage: toastMessage),
+            ),
+          ),
+        ],
+      );
+    }),
+    );
+  }
+
+  Widget _buildMobileLandscapeCanvas(
+    BuildContext context,
+    WidgetRef ref, {
+    required GameTableState tableState,
+    required GameTableNotifier notifier,
+    required GameUIState uiState,
+    required GameState gameState,
+    required String modeLabel,
+    required int displayScore,
+    required String toastMessage,
+    required bool isHumanTurn,
+    required bool isDrawPhase,
+    required bool isDiscardPhase,
+    required bool isGameComplete,
+    required bool isTournamentOver,
+    required Card? wildJoker,
+    required bool canDrop,
+    required int dropPenalty,
+    required bool canDiscard,
+    required bool canDeclare,
+    required List<CardGroup> cardGroups,
+    required int nextDealNumber,
+  }) {
     return Center(
       child: AspectRatio(
         aspectRatio: 1024.0 / 491.0,
@@ -945,44 +1135,7 @@ class GameTableScreen extends ConsumerWidget {
                   ),
                 ),
 
-                // 4. Center Toast Banner
-                Positioned(
-                  left: 334,
-                  top: 12,
-                  child: Container(
-                    height: 30,
-                    padding: const EdgeInsets.symmetric(horizontal: 14),
-                    decoration: BoxDecoration(
-                      gradient: const LinearGradient(
-                        colors: [Color(0xF00E1828), Color(0xF016263E)],
-                      ),
-                      borderRadius: BorderRadius.circular(20),
-                      border: Border.all(color: const Color(0x99F2CA50), width: 1.5),
-                      boxShadow: [
-                        BoxShadow(
-                          color: Colors.black.withValues(alpha: 0.6),
-                          blurRadius: 10,
-                          offset: const Offset(0, 3),
-                        ),
-                      ],
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const Icon(Icons.auto_awesome_rounded, color: Color(0xFFF2CA50), size: 13),
-                        const SizedBox(width: 6),
-                        Text(
-                          toastMessage,
-                          style: GoogleFonts.outfit(
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w700,
-                            color: const Color(0xFFFFFBEB),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
+                // 4. (Turn banner is drawn outside the canvas, below.)
 
                 // 5. Maya Host Badge
                 Positioned(
@@ -1235,7 +1388,7 @@ class GameTableScreen extends ConsumerWidget {
                   left: 897,
                   top: 52,
                   width: 112,
-                  height: 38,
+                  height: 48,
                   child: _buildMobilePillButton(
                     label: 'Discard',
                     icon: Icons.arrow_upward_rounded,
@@ -1258,9 +1411,9 @@ class GameTableScreen extends ConsumerWidget {
                 // Group Button
                 Positioned(
                   left: 6,
-                  top: 124,
+                  top: 122,
                   width: 112,
-                  height: 38,
+                  height: 52,
                   child: _buildMobilePillButton(
                     label: 'Group',
                     icon: Icons.folder_rounded,
@@ -1272,10 +1425,10 @@ class GameTableScreen extends ConsumerWidget {
                 ),
                 // Drop (40)
                 Positioned(
-                  left: 7,
-                  top: 171,
+                  left: 6,
+                  top: 182,
                   width: 112,
-                  height: 38,
+                  height: 52,
                   child: _buildMobilePillButton(
                     label: 'Drop ($dropPenalty)',
                     icon: Icons.flag_rounded,
@@ -1290,9 +1443,9 @@ class GameTableScreen extends ConsumerWidget {
                 // Sort Hand
                 Positioned(
                   left: 6,
-                  top: 218,
+                  top: 242,
                   width: 112,
-                  height: 38,
+                  height: 52,
                   child: _buildMobilePillButton(
                     label: 'Sort Hand',
                     icon: Icons.swap_vert_rounded,
@@ -1305,9 +1458,9 @@ class GameTableScreen extends ConsumerWidget {
                 // AI Group
                 Positioned(
                   left: 6,
-                  top: 267,
+                  top: 302,
                   width: 112,
-                  height: 38,
+                  height: 52,
                   child: _buildMobilePillButton(
                     label: 'AI Group',
                     icon: Icons.auto_awesome_rounded,
@@ -1887,7 +2040,7 @@ class GameTableScreen extends ConsumerWidget {
             mainAxisAlignment: MainAxisAlignment.center,
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(icon, color: isHovering ? const Color(0xFFF2CA50) : textColor, size: 14),
+              Icon(icon, color: isHovering ? const Color(0xFFF2CA50) : textColor, size: 17),
               const SizedBox(width: 5),
               Flexible(
                 child: FittedBox(
@@ -1896,7 +2049,7 @@ class GameTableScreen extends ConsumerWidget {
                     label,
                     style: GoogleFonts.outfit(
                       color: isHovering ? const Color(0xFFF2CA50) : textColor,
-                      fontSize: 12.5,
+                      fontSize: 15,
                       fontWeight: FontWeight.w800,
                       letterSpacing: 0.2,
                     ),
@@ -2126,111 +2279,6 @@ class GameTableScreen extends ConsumerWidget {
           ],
         ),
       ),
-    );
-  }
-
-  void _showDownloadApkDialog(BuildContext context) {
-    showDialog(
-      context: context,
-      builder: (ctx) {
-        return AlertDialog(
-          backgroundColor: const Color(0xFF0F1726),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(20),
-            side: const BorderSide(color: Color(0xFFF2CA50), width: 1.8),
-          ),
-          title: Row(
-            children: [
-              const Icon(Icons.android_rounded, color: Color(0xFF34D399), size: 28),
-              const SizedBox(width: 10),
-              Text(
-                'Download Android App',
-                style: GoogleFonts.cinzel(
-                  color: const Color(0xFFF2CA50),
-                  fontSize: 16,
-                  fontWeight: FontWeight.w900,
-                ),
-              ),
-            ],
-          ),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                'Get the native Maya AI Rummy experience on your Android phone for smoother 60fps animations and offline play.',
-                style: GoogleFonts.outfit(
-                  color: const Color(0xFFE2E8F0),
-                  fontSize: 13,
-                  height: 1.4,
-                ),
-              ),
-              const SizedBox(height: 14),
-              Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: const Color(0x2210B981),
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: const Color(0xFF10B981), width: 1),
-                ),
-                child: Row(
-                  children: [
-                    const Icon(Icons.verified_rounded, color: Color(0xFF34D399), size: 20),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        'Direct APK v1.0.0 • No Play Store required',
-                        style: GoogleFonts.outfit(
-                          color: const Color(0xFF6EE7B7),
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(),
-              child: Text(
-                'Cancel',
-                style: GoogleFonts.outfit(color: Colors.white60, fontWeight: FontWeight.w700),
-              ),
-            ),
-            ElevatedButton.icon(
-              onPressed: () {
-                Navigator.of(ctx).pop();
-                Clipboard.setData(const ClipboardData(text: 'https://github.com/vamsikrishnabendalam/maya-ai-rummy/raw/master/releases/maya_ai_rummy.apk'));
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                    backgroundColor: const Color(0xFF10B981),
-                    content: Text(
-                      'APK download link copied to clipboard!',
-                      style: GoogleFonts.outfit(color: Colors.white, fontWeight: FontWeight.bold),
-                    ),
-                  ),
-                );
-              },
-              icon: const Icon(Icons.download_rounded, color: Color(0xFF0F1726)),
-              label: Text(
-                'Copy Download Link',
-                style: GoogleFonts.outfit(
-                  color: const Color(0xFF0F1726),
-                  fontWeight: FontWeight.w900,
-                ),
-              ),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFFF2CA50),
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-              ),
-            ),
-          ],
-        );
-      },
     );
   }
 
@@ -2827,7 +2875,9 @@ class GameTableScreen extends ConsumerWidget {
     required Card? wildJoker,
   }) {
     final size = MediaQuery.of(context).size;
-    final isDesktop = Responsive.isDesktop(context) || size.width >= 1024;
+    // Full-size header only from 1200 px; below that (tablets, small laptops)
+    // the compact sizes keep the badges, message and buttons from colliding.
+    final isDesktop = size.width >= 1200 && size.height >= 550;
     final isTablet = Responsive.isTablet(context) ||
         (size.width >= 768 && size.width < 1024);
     final isLockedJoker = tableState.gameSettings.isClosedJoker &&
@@ -2839,6 +2889,7 @@ class GameTableScreen extends ConsumerWidget {
         detail: tableState.gameSettings.gameMode,
         status: toastMessage,
         onMenu: () => _showMobileGameMenu(context, ref),
+        banner: _buildMayaTurnBanner(context, ref, toastMessage: toastMessage),
       );
     }
 
@@ -2871,14 +2922,9 @@ class GameTableScreen extends ConsumerWidget {
           ),
         ],
       ),
-      child: Stack(
-        alignment: Alignment.center,
-        children: [
-          // Left and Right HUD Controls
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      child: Row(
             children: [
-              // Left: Title, Game mode badges, Mini Joker
+              // Left: Title, Game mode badge, Mini Joker
               Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
@@ -2892,28 +2938,6 @@ class GameTableScreen extends ConsumerWidget {
                     ),
                   ),
                   SizedBox(width: isDesktop ? 8 : 5),
-                  if (isDesktop || size.width >= 960) ...[
-                    Container(
-                      padding: EdgeInsets.symmetric(
-                        horizontal: isDesktop ? 8 : 5,
-                        vertical: isDesktop ? 3.5 : 2,
-                      ),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFF2CA50).withValues(alpha: 0.12),
-                        borderRadius: BorderRadius.circular(10),
-                      ),
-                      child: Text(
-                        '6-MAX',
-                        style: GoogleFonts.outfit(
-                          fontSize: isDesktop ? 10.0 : 8.5,
-                          fontWeight: FontWeight.w800,
-                          color: const Color(0xFFF2CA50),
-                          letterSpacing: 0.8,
-                        ),
-                      ),
-                    ),
-                    SizedBox(width: isDesktop ? 6 : 4),
-                  ],
                   Container(
                     padding: EdgeInsets.symmetric(
                       horizontal: isDesktop ? 8 : 5,
@@ -2942,6 +2966,22 @@ class GameTableScreen extends ConsumerWidget {
                   _buildMiniWildJokerPill(wildJoker, isLockedJoker,
                       isDesktop: isDesktop),
                 ],
+              ),
+
+              // Middle: status message, given only the space between the
+              // two groups so it truncates instead of covering them.
+              Expanded(
+                child: Padding(
+                  padding: EdgeInsets.symmetric(horizontal: isDesktop ? 12 : 6),
+                  child: Center(
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: _buildMayaTurnBanner(context, ref,
+                          toastMessage: toastMessage,
+                          scale: isDesktop ? 1.25 : 1.12),
+                    ),
+                  ),
+                ),
               ),
 
               // Right: Scorecard Button, Virtual Coins & Table rules pill
@@ -3156,27 +3196,6 @@ class GameTableScreen extends ConsumerWidget {
               ),
             ],
           ),
-
-          // Exactly Center-Screen Informative Toast Pill (Guaranteed Horizontally Centered)
-          Center(
-            child: _buildToastPill(
-              toastMessage,
-              isDesktop: isDesktop,
-              onTap: tableState.isAwaitingHumanDeclarationShow
-                  ? () => _showOpponentDeclarationModal(context, ref)
-                  : (isGameComplete
-                      ? () {
-                          if (isTournamentOver) {
-                            notifier.resetTournament();
-                          } else {
-                            _checkTournamentStatus(context, ref);
-                          }
-                        }
-                      : null),
-            ),
-          ),
-        ],
-      ),
     );
   }
 
@@ -4501,6 +4520,7 @@ class GameTableScreen extends ConsumerWidget {
     } else {
       context.go('/');
     }
+    unawaited(AdsService.instance.maybeShowInterstitial());
   }
 
   void _handleDiscardAndDeclare(BuildContext context, WidgetRef ref,
@@ -4525,9 +4545,9 @@ class GameTableScreen extends ConsumerWidget {
           onDismiss: () {
             Navigator.of(ctx).pop();
           },
-          onNewGame: () {
+          onNewGame: () async {
             Navigator.of(ctx).pop();
-            _checkTournamentStatus(context, ref);
+            if (context.mounted) _checkTournamentStatus(context, ref);
           },
           onViewScoreCard: () {
             Navigator.of(ctx).pop();
@@ -4893,6 +4913,10 @@ class GameTableScreen extends ConsumerWidget {
 
   void _handleDrop(BuildContext context, WidgetRef ref) {
     final notifier = ref.read(gameTableProvider.notifier);
+    if (!notifier.canHumanDrop) return;
+    // Freeze the clock now, not a frame later, so a timeout can't auto-draw
+    // while the confirmation is on screen.
+    notifier.setTurnTimerPaused(true);
 
     final tableState = ref.read(gameTableProvider);
 
@@ -4927,10 +4951,10 @@ class GameTableScreen extends ConsumerWidget {
                   ElevatedButton.styleFrom(backgroundColor: AppColors.danger),
               onPressed: () {
                 Navigator.of(ctx).pop();
-
-                notifier.dropCurrentHand();
-
-                _checkTournamentStatus(context, ref);
+                // Only move on if the drop really happened.
+                if (notifier.dropCurrentHand()) {
+                  _checkTournamentStatus(context, ref);
+                }
               },
               child: const Text('Confirm Drop',
                   style: TextStyle(color: Colors.white)),
@@ -4947,6 +4971,9 @@ class GameTableScreen extends ConsumerWidget {
     final notifier = ref.read(gameTableProvider.notifier);
 
     if (tableState.isTournamentOver) {
+      // The only in-game interstitial slot: once the whole match is over
+      // (never between deals). Cooldown and failures are handled inside.
+      unawaited(AdsService.instance.maybeShowInterstitial());
       final isHumanWinner = tableState.isHumanTournamentWinner;
       String contentMessage = '';
       if (tableState.gameSettings.isPointsRummy) {

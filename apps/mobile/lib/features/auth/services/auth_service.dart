@@ -332,6 +332,22 @@ class AuthService {
     return _currentUser ?? guest;
   }
 
+  /// Permanently deletes the signed-in account on the server (profile, stats,
+  /// wallet ledger and Firebase Auth user), then signs out locally.
+  Future<void> deleteAccount() async {
+    await FirebaseFunctions.instance
+        .httpsCallable('deleteAccount', options: HttpsCallableOptions(timeout: const Duration(seconds: 60)))
+        .call();
+    if (!kIsWeb) {
+      try {
+        await GoogleSignIn().disconnect();
+      } catch (e) {
+        debugPrint('[AuthService] Google disconnect after deletion: $e');
+      }
+    }
+    await signOut();
+  }
+
   Future<void> signOut() async {
     await _stopWatchingProfile();
     try {

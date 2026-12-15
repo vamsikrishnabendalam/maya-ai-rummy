@@ -12,6 +12,7 @@ void main() {
       addTearDown(container.dispose);
       final notifier = container.read(gameTableProvider.notifier);
       addTearDown(notifier.cancelTurnTimer);
+      notifier.startNewGame(); // the table screen deals; providers no longer auto-deal
       await Future<void>.value();
 
       final beforeDraw = notifier.state;
