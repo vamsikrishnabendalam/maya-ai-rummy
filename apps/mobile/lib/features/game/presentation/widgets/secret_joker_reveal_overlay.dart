@@ -228,13 +228,20 @@ class _SecretJokerRevealOverlayState extends ConsumerState<SecretJokerRevealOver
                                 size: 20,
                               ),
                               const SizedBox(width: 8),
-                              Text(
-                                'SECRET WILD JOKER REVEALED',
-                                style: GoogleFonts.outfit(
-                                  fontSize: 14.5,
-                                  fontWeight: FontWeight.w900,
-                                  color: const Color(0xFFFDE68A),
-                                  letterSpacing: 1.2,
+                              // Scales down on narrow (portrait phone) screens.
+                              Flexible(
+                                child: FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  child: Text(
+                                    'SECRET WILD JOKER REVEALED',
+                                    maxLines: 1,
+                                    style: GoogleFonts.outfit(
+                                      fontSize: 14.5,
+                                      fontWeight: FontWeight.w900,
+                                      color: const Color(0xFFFDE68A),
+                                      letterSpacing: 1.2,
+                                    ),
+                                  ),
                                 ),
                               ),
                               const SizedBox(width: 8),

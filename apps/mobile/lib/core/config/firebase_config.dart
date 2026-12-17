@@ -1,5 +1,8 @@
 import 'package:flutter/foundation.dart';
 import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:cloud_functions/cloud_functions.dart';
 
 class FirebaseConfig {
   static const String projectId = 'maya-rummy-vk';
@@ -25,7 +28,16 @@ class FirebaseConfig {
   static Future<bool> initialize() async {
     if (_isInitialized) return true;
     try {
-      if (kIsWeb) {
+      const emulatorHost = String.fromEnvironment('FIREBASE_EMULATOR_HOST');
+      if (emulatorHost.isNotEmpty) {
+        await Firebase.initializeApp(options: const FirebaseOptions(
+          apiKey: 'emulator-key', appId: '1:123456789:web:abcdef',
+          messagingSenderId: '123456789', projectId: 'demo-maya-rummy',
+        ));
+        FirebaseFirestore.instance.useFirestoreEmulator(emulatorHost, 8085);
+        FirebaseFunctions.instance.useFunctionsEmulator(emulatorHost, 5001);
+        await FirebaseAuth.instance.useAuthEmulator(emulatorHost, 9099);
+      } else if (kIsWeb) {
         await Firebase.initializeApp(options: webOptions);
       } else {
         try {

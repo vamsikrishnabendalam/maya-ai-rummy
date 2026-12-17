@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import '../../../../core/theme/app_colors.dart';
@@ -17,12 +18,15 @@ class JoinRedirectScreen extends ConsumerStatefulWidget {
 class _JoinRedirectScreenState extends ConsumerState<JoinRedirectScreen> {
   bool _isLoading = true;
   bool _needsLogin = false;
+  bool _needsPassword = false;
   String? _errorMessage;
   final TextEditingController _guestNameController = TextEditingController();
+  final TextEditingController _passwordController = TextEditingController();
 
   @override
   void dispose() {
     _guestNameController.dispose();
+    _passwordController.dispose();
     super.dispose();
   }
 
@@ -30,7 +34,7 @@ class _JoinRedirectScreenState extends ConsumerState<JoinRedirectScreen> {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      _checkAuthAndJoin();
+      if (mounted) _checkAuthAndJoin();
     });
   }
 
@@ -100,6 +104,7 @@ class _JoinRedirectScreenState extends ConsumerState<JoinRedirectScreen> {
     try {
       final res = await ref.read(multiplayerLobbyProvider.notifier).joinTable(
         roomCode: widget.roomCode,
+        password: _passwordController.text.trim(),
       );
       if (mounted) {
         if (res['activeGameId'] != null && (res['status'] == 'PLAYING' || res['status'] == 'IN_PROGRESS')) {
@@ -112,6 +117,8 @@ class _JoinRedirectScreenState extends ConsumerState<JoinRedirectScreen> {
       if (mounted) {
         setState(() {
           _isLoading = false;
+          _needsPassword = (e is FirebaseFunctionsException && e.message == 'Incorrect table password.') ||
+              e.toString().contains('Incorrect table password.');
           _errorMessage = e.toString().replaceAll('Exception: ', '');
         });
       }
@@ -276,6 +283,13 @@ class _JoinRedirectScreenState extends ConsumerState<JoinRedirectScreen> {
                       textAlign: TextAlign.center,
                       style: const TextStyle(color: AppColors.textMuted, fontSize: 13),
                     ),
+                    if (_needsPassword)
+                      TextField(
+                        controller: _passwordController,
+                        obscureText: true,
+                        decoration: const InputDecoration(labelText: 'Room password'),
+                        onSubmitted: (_) => _checkAuthAndJoin(),
+                      ),
                     const SizedBox(height: 20),
                     Row(
                       mainAxisAlignment: MainAxisAlignment.center,

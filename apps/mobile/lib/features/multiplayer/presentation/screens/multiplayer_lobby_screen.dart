@@ -1,3 +1,6 @@
+import 'dart:async';
+
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -21,13 +24,45 @@ class _MultiplayerLobbyScreenState extends ConsumerState<MultiplayerLobbyScreen>
   bool _isStarting = false;
   String? _statusNotice;
   bool _hasBeenSeated = false;
+  // C14: navigation side effects scheduled from build() must run once, not on every rebuild.
+  String? _navigatedToGameId;
+  bool _hasHandledRemoval = false;
+  // S5: seated lobby players ping every minute; the server releases seats silent for 5 minutes.
+  Timer? _presenceTimer;
 
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _ensureJoined();
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      await _ensureJoined();
+      if (mounted) _pingPresence(); // ping at once, not 60 s later
     });
+    _presenceTimer = Timer.periodic(const Duration(seconds: 60), (_) => _pingPresence());
+  }
+
+  @override
+  void dispose() {
+    _presenceTimer?.cancel();
+    super.dispose();
+  }
+
+  void _pingPresence() {
+    final user = ref.read(authProvider);
+    final lobby = ref.read(multiplayerLobbyProvider).valueOrNull;
+    if (user == null || lobby == null || lobby.status != 'WAITING') return;
+    if (!lobby.players.any((p) => p.uid == user.uid)) return;
+    unawaited(ref.read(multiplayerServiceProvider).pingLobbyPresence(lobby.tableId));
+  }
+
+  /// Plain words for a failed lobby load, instead of a raw error code.
+  static String _friendlyError(Object error) {
+    if (error is FirebaseFunctionsException) {
+      if (error.code == 'deadline-exceeded' || error.code == 'unavailable') {
+        return 'The server took too long to answer. Check your connection and try again.';
+      }
+      return error.message ?? 'Something went wrong. Please try again.';
+    }
+    return error.toString().replaceAll('Exception: ', '');
   }
 
   Future<void> _ensureJoined() async {
@@ -89,8 +124,14 @@ class _MultiplayerLobbyScreenState extends ConsumerState<MultiplayerLobbyScreen>
               children: [
                 const Icon(Icons.error_outline, color: Colors.redAccent, size: 48),
                 const SizedBox(height: 12),
-                Text('Error: $err', textAlign: TextAlign.center, style: const TextStyle(color: Colors.white)),
+                Text(_friendlyError(err), textAlign: TextAlign.center, style: const TextStyle(color: Colors.white, fontSize: 16)),
                 const SizedBox(height: 16),
+                OutlinedButton(
+                  style: OutlinedButton.styleFrom(foregroundColor: Colors.white, side: const BorderSide(color: Colors.white54)),
+                  onPressed: _ensureJoined,
+                  child: const Text('Try again'),
+                ),
+                const SizedBox(height: 10),
                 ElevatedButton(
                   style: ElevatedButton.styleFrom(backgroundColor: AppColors.accent, foregroundColor: Colors.black),
                   onPressed: () => context.go('/multiplayer'),
@@ -134,9 +175,11 @@ class _MultiplayerLobbyScreenState extends ConsumerState<MultiplayerLobbyScreen>
           }
 
           // If game has started, navigate to game table screen!
-          if (lobby.isPlaying && lobby.activeGameId != null) {
+          final activeGameId = lobby.activeGameId;
+          if (lobby.isPlaying && activeGameId != null && _navigatedToGameId != activeGameId) {
+            _navigatedToGameId = activeGameId;
             WidgetsBinding.instance.addPostFrameCallback((_) {
-              context.go('/table/${lobby.activeGameId}');
+              if (mounted) context.go('/table/$activeGameId');
             });
           }
 
@@ -149,7 +192,8 @@ class _MultiplayerLobbyScreenState extends ConsumerState<MultiplayerLobbyScreen>
           final wasRemovedAfterBeingSeated = _hasBeenSeated && !isUserInLobby;
 
           // If non-host player was kicked by host
-          if (user != null && (wasKickedAuthoritatively || wasRemovedAfterBeingSeated)) {
+          if (user != null && (wasKickedAuthoritatively || wasRemovedAfterBeingSeated) && !_hasHandledRemoval) {
+            _hasHandledRemoval = true;
             WidgetsBinding.instance.addPostFrameCallback((_) {
               if (mounted) {
                 ScaffoldMessenger.of(context).showSnackBar(

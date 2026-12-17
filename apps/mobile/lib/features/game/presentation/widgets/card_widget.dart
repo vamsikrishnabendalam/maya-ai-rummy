@@ -78,12 +78,12 @@ class _CardWidgetState extends State<CardWidget>
   String _getCardAssetPath(Card card) {
     if (card.isPrintedJoker) {
       return card.jokerIndex == 1
-          ? 'assets/cards/joker_blue.png'
-          : 'assets/cards/joker_color.png';
+          ? 'assets/cards/joker_blue.webp'
+          : 'assets/cards/joker_color.webp';
     }
     final suitName = card.suit?.name ?? 'hearts';
     final rankName = card.rank?.name ?? 'ace';
-    return 'assets/cards/${suitName}_$rankName.png';
+    return 'assets/cards/${suitName}_$rankName.webp';
   }
 
   @override

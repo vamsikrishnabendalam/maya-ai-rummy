@@ -19,7 +19,7 @@ class AvatarItem {
 class AvatarCatalog {
   static const AvatarItem defaultAvatar = AvatarItem(
     id: 'default_avatar',
-    name: 'Royal Blue Mascot',
+    name: 'Royal Jester',
     category: 'default',
     assetPath: 'assets/avatars/default_avatar.webp',
     thumbPath: 'assets/avatars/default_avatar_thumb.webp',

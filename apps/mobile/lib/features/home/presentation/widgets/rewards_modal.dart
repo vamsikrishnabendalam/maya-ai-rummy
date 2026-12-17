@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../../../rewards/presentation/free_coins_card.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../../auth/providers/auth_provider.dart';
@@ -186,13 +187,19 @@ class _RewardsModalState extends ConsumerState<RewardsModal> with SingleTickerPr
 
   // --- TAB 1: DAILY REWARDS ---
   Widget _buildDailyRewardsTab(dynamic user, bool isClaimedToday) {
-    final streak = user?.loginStreak ?? 1;
+    // Same rule as the server (functions/economy.js rewardFor): the streak
+    // goes on only if yesterday was claimed, and restarts after Day 7.
+    final int claimedStreak = user?.loginStreak ?? 0;
+    final continues = user?.lastRewardDate == RewardsService.getYesterdayUtcString();
+    final streak = isClaimedToday ? claimedStreak.clamp(1, 7) : (continues ? claimedStreak % 7 + 1 : 1);
 
     return SingleChildScrollView(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          const FreeCoinsCard(),
+          const SizedBox(height: 12),
           Container(
             padding: const EdgeInsets.all(14),
             decoration: BoxDecoration(
@@ -211,7 +218,7 @@ class _RewardsModalState extends ConsumerState<RewardsModal> with SingleTickerPr
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        'Day $streak Login Streak',
+                        isClaimedToday ? 'Day $streak claimed - see you tomorrow!' : 'Day $streak reward is ready',
                         style: const TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.bold),
                       ),
                       const SizedBox(height: 2),

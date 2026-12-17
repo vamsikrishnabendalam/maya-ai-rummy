@@ -13,14 +13,6 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
-    // Suppress RenderFlex overflow errors in test output for clean verification
-    final oldHandler = FlutterError.onError;
-    FlutterError.onError = (FlutterErrorDetails details) {
-      if (details.exceptionAsString().contains('overflowed')) return;
-      oldHandler?.call(details);
-    };
-    addTearDown(() => FlutterError.onError = oldHandler);
-
     final roundScores = [
       RoundScore(
         roundNumber: 1,
@@ -94,13 +86,6 @@ void main() {
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
-
-    final oldHandler = FlutterError.onError;
-    FlutterError.onError = (FlutterErrorDetails details) {
-      if (details.exceptionAsString().contains('overflowed')) return;
-      oldHandler?.call(details);
-    };
-    addTearDown(() => FlutterError.onError = oldHandler);
 
     final container = ProviderContainer();
     addTearDown(container.dispose);

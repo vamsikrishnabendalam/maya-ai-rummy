@@ -35,8 +35,9 @@ void main() {
       final container = ProviderContainer();
 
       final notifier = container.read(gameTableProvider.notifier);
+      notifier.startNewGame(); // the table screen deals; providers no longer auto-deal
 
-      // Allow startNewGame microtask and UI action timers to execute
+      // Allow UI action timers to execute
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 700));
 

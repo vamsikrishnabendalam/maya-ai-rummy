@@ -13,7 +13,9 @@ import '../../../game/presentation/widgets/player_hand.dart';
 import '../../../game/presentation/widgets/royal_life_checklist_bar.dart';
 import '../../models/table_models.dart';
 import '../widgets/multiplayer_table_background.dart';
+import '../../../game/providers/table_theme_provider.dart';
 import '../widgets/multiplayer_opponents_layer.dart';
+import '../../voice/voice_chat_button.dart';
 
 /// Interactive standalone preview screen for Multiplayer Royal Casino Hall tables (2, 3, 4, 5, 6 players).
 class Multiplayer2PPreviewScreen extends ConsumerStatefulWidget {
@@ -154,6 +156,12 @@ class _Multiplayer2PPreviewScreenState extends ConsumerState<Multiplayer2PPrevie
     final size = MediaQuery.of(context).size;
     final isDesktop = Responsive.isDesktop(context) || size.width >= 1024;
     final isTablet = Responsive.isTablet(context) || (size.width >= 768 && size.width < 1024);
+    // Same hand scaling as the live table.
+    final handTrayWidth = isDesktop ? 1440.0 : (isTablet ? 1120.0 : 960.0);
+    final handScale = math
+        .min(1.0, math.min(size.width / (handTrayWidth + 160), size.height / 920))
+        .clamp(0.55, 1.0);
+    final handLayoutWidth = math.min(handTrayWidth, size.width / handScale);
 
     final maxPlayers = _activeCapacity;
     final opponents = _getOpponentsForCapacity(maxPlayers);
@@ -170,13 +178,29 @@ class _Multiplayer2PPreviewScreenState extends ConsumerState<Multiplayer2PPrevie
         backgroundColor: Colors.transparent,
         body: MultiplayerTableBackground(
           maxPlayers: maxPlayers,
-          child: _buildMobileLandscapeLayout(
-            context,
-            maxPlayers: maxPlayers,
-            opponents: opponents,
-            turnId: turnId,
-            dealerId: dealerId,
-            toastMessage: toastMessage,
+          child: LayoutBuilder(
+            builder: (context, box) => Stack(children: [
+              Positioned.fill(
+                child: _buildMobileLandscapeLayout(
+                  context,
+                  maxPlayers: maxPlayers,
+                  opponents: opponents,
+                  turnId: turnId,
+                  dealerId: dealerId,
+                  toastMessage: toastMessage,
+                ),
+              ),
+              Positioned(
+                right: 10,
+                top: box.maxHeight * 0.30,
+                child: VoiceChatButton(
+                  tableId: 'preview',
+                  myUid: 'me',
+                  players: opponents,
+                  compact: true,
+                ),
+              ),
+            ]),
           ),
         ),
       );
@@ -194,6 +218,13 @@ class _Multiplayer2PPreviewScreenState extends ConsumerState<Multiplayer2PPrevie
             child: Stack(
               clipBehavior: Clip.none,
               children: [
+                Positioned.fill(
+                  child: MultiplayerTableArt(
+                    players: maxPlayers,
+                    theme: RummyTableTheme.royalHall,
+                  ),
+                ),
+
                 // 1. LAYER 1: 3D PERSPECTIVE WARPED TABLE SURFACE
                 Positioned.fill(
                   child: Transform(
@@ -282,12 +313,14 @@ class _Multiplayer2PPreviewScreenState extends ConsumerState<Multiplayer2PPrevie
 
             // 3. Player 13-Card Hand Tray (Pinned to literal bottom: 2)
             Positioned(
-              left: 0,
-              right: 0,
+              left: (size.width - handLayoutWidth) / 2,
+              width: handLayoutWidth,
               bottom: 2,
-              child: Center(
+              child: Transform.scale(
+                scale: handScale,
+                alignment: Alignment.bottomCenter,
                 child: SizedBox(
-                  width: isDesktop ? 1440 : (isTablet ? 1120 : 960),
+                  width: handLayoutWidth,
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
@@ -320,6 +353,13 @@ class _Multiplayer2PPreviewScreenState extends ConsumerState<Multiplayer2PPrevie
                   ),
                 ),
               ),
+            ),
+
+            // 3b. Table voice chat (same spot as the live table)
+            Positioned(
+              left: isDesktop ? 52 : 20,
+              bottom: isDesktop ? 230 : 200,
+              child: VoiceChatButton(tableId: 'preview', myUid: 'me', players: opponents),
             ),
 
             // 4. Left Action Controls: Drop, Sort Hand, AI Group
@@ -1019,6 +1059,14 @@ class _Multiplayer2PPreviewScreenState extends ConsumerState<Multiplayer2PPrevie
             child: Stack(
               clipBehavior: Clip.none,
               children: [
+                Positioned.fill(
+                  child: MultiplayerTableArt(
+                    players: maxPlayers,
+                    theme: RummyTableTheme.royalHall,
+                    isMobile: true,
+                  ),
+                ),
+
                 // 1. LAYER 1: MULTIPLAYER OPPONENTS LAYER (Armchair seated opponents 2P to 6P)
                 Positioned.fill(
                   child: MultiplayerOpponentsLayer(

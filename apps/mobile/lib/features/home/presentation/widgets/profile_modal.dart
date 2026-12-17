@@ -2,13 +2,15 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import 'google_sign_in_config_dialog.dart';
+import '../../../../core/widgets/sign_in_error.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../../auth/models/avatar_catalog.dart';
 import '../../../auth/presentation/widgets/avatar_picker_modal.dart';
 import '../../../auth/providers/auth_provider.dart';
 import '../../../auth/presentation/widgets/profile_setup_modal.dart';
 import '../../../wallet/services/wallet_service.dart';
+import '../../../premium/premium_sheet.dart';
+import '../../../premium/premium_tile.dart';
 import '../../../wallet/models/coin_transaction.dart';
 import '../../../progression/models/progression_models.dart';
 
@@ -21,6 +23,51 @@ class ProfileModal extends ConsumerWidget {
       barrierColor: Colors.black87,
       builder: (ctx) => const ProfileModal(),
     );
+  }
+
+  static Future<void> _confirmDeleteAccount(BuildContext context, WidgetRef ref) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final navigator = Navigator.of(context);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: const Color(0xFF0A1526),
+        title: const Text('Delete account?', style: TextStyle(color: Colors.white)),
+        content: Text(
+          'This permanently deletes your profile, coins, XP, achievements and match statistics. '
+          'It cannot be undone.'
+          '${(ref.read(authProvider)?.premium.source == 'PLAY' && (ref.read(authProvider)?.isPremium ?? false)) ? '\n\nYour Premium subscription is billed by Google Play. '
+              'Cancel it there first: deleting your account does not stop the payments.' : ''}',
+          style: const TextStyle(color: Colors.white70),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            style: TextButton.styleFrom(foregroundColor: Colors.redAccent),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Delete permanently'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    try {
+      await ref.read(authProvider.notifier).deleteAccount();
+      navigator.pop();
+      messenger.showSnackBar(const SnackBar(content: Text('Your account has been deleted.')));
+    } catch (e) {
+      debugPrint('[ProfileModal] Account deletion failed: $e');
+      final busy = e.toString().contains('current match');
+      messenger.showSnackBar(SnackBar(
+        backgroundColor: Colors.redAccent,
+        content: Text(busy
+            ? 'Finish or leave your current match before deleting your account.'
+            : 'Could not delete your account. Check your connection and try again.'),
+      ));
+    }
   }
 
   @override
@@ -212,6 +259,10 @@ class ProfileModal extends ConsumerWidget {
                               fontWeight: FontWeight.bold,
                             ),
                           ),
+                          if (user?.isPremium ?? false) ...[
+                            const SizedBox(height: 6),
+                            const PremiumBadge(),
+                          ],
                           const SizedBox(height: 4),
                           if (user != null) ...[
                             Container(
@@ -279,18 +330,7 @@ class ProfileModal extends ConsumerWidget {
                                         }
                                       } catch (e) {
                                         if (context.mounted) {
-                                          if (e.toString().contains('10') ||
-                                              e.toString().contains('DEVELOPER_ERROR') ||
-                                              e.toString().contains('sign_in_failed')) {
-                                            GoogleSignInConfigDialog.show(context);
-                                          } else {
-                                            ScaffoldMessenger.of(context).showSnackBar(
-                                              SnackBar(
-                                                content: Text('Sign in notice: $e'),
-                                                backgroundColor: Colors.redAccent,
-                                              ),
-                                            );
-                                          }
+                                          showSignInError(context, e);
                                         }
                                       }
                                     },
@@ -310,6 +350,14 @@ class ProfileModal extends ConsumerWidget {
                                   },
                                 ),
                               ],
+                            ),
+                            TextButton(
+                              style: TextButton.styleFrom(
+                                foregroundColor: Colors.white54,
+                                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                              ),
+                              onPressed: () => _confirmDeleteAccount(context, ref),
+                              child: const Text('Delete account', style: TextStyle(fontSize: 11, decoration: TextDecoration.underline)),
                             ),
                           ] else ...[
                             const SizedBox(height: 8),
@@ -334,18 +382,7 @@ class ProfileModal extends ConsumerWidget {
                                   }
                                 } catch (e) {
                                   if (context.mounted) {
-                                    if (e.toString().contains('10') ||
-                                        e.toString().contains('DEVELOPER_ERROR') ||
-                                        e.toString().contains('sign_in_failed')) {
-                                      GoogleSignInConfigDialog.show(context);
-                                    } else {
-                                      ScaffoldMessenger.of(context).showSnackBar(
-                                        SnackBar(
-                                          content: Text('Sign in notice: $e'),
-                                          backgroundColor: Colors.redAccent,
-                                        ),
-                                      );
-                                    }
+                                    showSignInError(context, e);
                                   }
                                 }
                               },
@@ -397,6 +434,8 @@ class ProfileModal extends ConsumerWidget {
                         ],
                       ),
                     ),
+                    const SizedBox(height: 16),
+                    const PremiumTile(),
                     const SizedBox(height: 20),
 
                     // Career Summary Grid (Real Metrics!)

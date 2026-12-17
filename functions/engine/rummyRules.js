@@ -175,6 +175,7 @@ function validateImpureSequence(cards, wildJokerCard) {
     // 3 or more jokers form a valid impure sequence
     return { isValid: true, type: 'impureSequence' };
   }
+  if (cards.length > 13) return { isValid: false, type: 'invalid' };
 
   const targetSuit = naturals[0].suit;
   if (naturals.some(c => c.suit !== targetSuit)) {
@@ -338,12 +339,63 @@ function validateDeclaration(groups, wildJokerCard) {
  * If pure sequence is missing: all cards count as deadwood (capped at 80).
  */
 function calculateLoserScore(hand, wildJokerCard, maxPenalty = 80) {
-  let deadwood = 0;
-  for (const card of hand) {
-    const cardObj = typeof card === 'number' ? cardFromInt(card) : card;
-    deadwood += getCardDeadwoodValue(cardObj, wildJokerCard);
+  const cards = hand.map(card => typeof card === 'number' ? cardFromInt(card) : card);
+  const values = cards.map(card => getCardDeadwoodValue(card, wildJokerCard));
+  const total = values.reduce((sum, value) => sum + value, 0);
+  const saved = cards.length <= 14 && hasPureSequenceInHand(cards)
+    ? evaluatePartitions(cards, wildJokerCard).saved : 0;
+  return Math.min(maxPenalty, total - saved);
+}
+
+function meldType(group, joker) {
+  if (validatePureSequence(group, joker).isValid) return 2;
+  if (validateImpureSequence(group, joker).isValid) return 1;
+  return validateSet(group, joker).isValid ? 0 : -1;
+}
+
+function scoreGroups(groups, joker, maxPenalty) {
+  const types = groups.map(group => meldType(group, joker));
+  const lives = types.filter(type => type > 0).length;
+  const firstLife = types.indexOf(2);
+  const score = groups.reduce((sum, group, index) => {
+    if (firstLife >= 0 && (lives >= 2 ? types[index] >= 0 : index === firstLife)) return sum;
+    return sum + group.reduce((points, card) => points + getCardDeadwoodValue(card, joker), 0);
+  }, 0);
+  return Math.min(score, maxPenalty);
+}
+
+function evaluatePartitions(cards, joker) {
+  const size = 1 << cards.length;
+  const byFirst = cards.map(() => []);
+  let bestPure = 0;
+  for (let mask = 1; mask < size; mask++) {
+    const group = cards.filter((_, i) => (mask & (1 << i)) !== 0);
+    if (group.length < 3) continue;
+    const type = meldType(group, joker);
+    if (type < 0) continue;
+    const points = group.reduce((sum, card) => sum + getCardDeadwoodValue(card, joker), 0);
+    if (type === 2) bestPure = Math.max(bestPure, points);
+    byFirst[31 - Math.clz32(mask & -mask)].push({ mask, type, points });
   }
-  return Math.min(deadwood, maxPenalty);
+  const memo = new Map();
+  function search(mask, pure, sequences, canSkip) {
+    if (mask === 0) return pure && sequences >= 2 ? 0 : -Infinity;
+    const key = (((mask * 2 + Number(pure)) * 3 + sequences) * 2 + Number(canSkip));
+    if (memo.has(key)) return memo.get(key);
+    const first = mask & -mask;
+    let best = canSkip ? search(mask ^ first, pure, sequences, true) : -Infinity;
+    for (const meld of byFirst[31 - Math.clz32(first)]) {
+      if ((mask & meld.mask) !== meld.mask) continue;
+      best = Math.max(best, meld.points + search(mask ^ meld.mask, pure || meld.type === 2,
+        Math.min(2, sequences + Number(meld.type > 0)), canSkip));
+    }
+    memo.set(key, best);
+    return best;
+  }
+  return {
+    saved: Math.max(bestPure, search(size - 1, false, 0, true)),
+    canDeclare: Number.isFinite(search(size - 1, false, 0, false)),
+  };
 }
 
 module.exports = {
@@ -360,6 +412,8 @@ module.exports = {
   validateSet,
   validateDeclaration,
   calculateLoserScore,
+  scoreGroups,
+  evaluatePartitions,
   getCardDeadwoodValue,
   hasPureSequenceInHand,
 };

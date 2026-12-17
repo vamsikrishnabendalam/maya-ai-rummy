@@ -12,10 +12,66 @@
   <meta http-equiv="Content-Security-Policy" content="upgrade-insecure-requests">
   <title>Maya AI Rummy</title>
   <link rel="manifest" href="manifest.json">
+  <!-- Lets AdSense verify the site even though the ad script loads later. -->
+  <meta name="google-adsense-account" content="ca-pub-9175194985468127">
 
-  <!-- Google AdSense -->
-  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-9175194985468127"
-    crossorigin="anonymous"></script>
+  <!-- Google AdSense, plus the H5 Games Ads API (adBreak) for rewarded
+       videos. On localhost Google serves test ads. Real rewarded ads need the
+       site approved for H5 Games Ads in AdSense; until then adBreak reports
+       "not ready" and the app shows "no video available". -->
+  <script>
+    // The ad script is loaded by the app (window.mayaLoadAds) once it knows
+    // the player is not Premium, so Premium players never load any ads.
+    window.mayaLoadAds = function () {
+      if (window.__mayaAdsLoaded) return;
+      window.__mayaAdsLoaded = true;
+      var tag = document.createElement('script');
+      tag.async = true;
+      tag.crossOrigin = 'anonymous';
+      tag.src = 'https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-9175194985468127';
+      if (location.hostname === 'localhost' || location.hostname === '127.0.0.1') {
+        tag.setAttribute('data-adbreak-test', 'on');
+      }
+      document.head.appendChild(tag);
+    };
+    window.adsbygoogle = window.adsbygoogle || [];
+    window.adBreak = window.adConfig = function (o) { window.adsbygoogle.push(o); };
+    window.adConfig({ preloadAdBreaks: 'on', sound: 'on' });
+
+    // Called from the app. Resolves 'viewed' (reward earned), 'dismissed'
+    // (closed early) or 'unavailable' (no ad to show).
+    window.mayaShowRewardedAd = function () {
+      // Premium players may still opt in to reward videos.
+      window.mayaLoadAds();
+      return new Promise(function (resolve) {
+        var result = 'unavailable';
+        var settled = false;
+        function finish(value) { if (!settled) { settled = true; resolve(value); } }
+        // An ad blocker or missing approval means no callback ever comes;
+        // give up if no ad is offered within 10 s, and after 2 min at most.
+        var noAd = setTimeout(function () { finish('unavailable'); }, 10000);
+        var guard = setTimeout(function () { finish(result); }, 120000);
+        try {
+          window.adBreak({
+            type: 'reward',
+            name: 'free_coins',
+            beforeReward: function (showAdFn) {
+              // Too late: the app already moved on, so don't play an unpaid ad.
+              if (settled) return;
+              clearTimeout(noAd); result = 'dismissed'; showAdFn();
+            },
+            adDismissed: function () { result = 'dismissed'; },
+            adViewed: function () { result = 'viewed'; },
+            adBreakDone: function () { clearTimeout(noAd); clearTimeout(guard); finish(result); },
+          });
+        } catch (e) {
+          clearTimeout(noAd);
+          clearTimeout(guard);
+          finish('unavailable');
+        }
+      });
+    };
+  </script>
 </head>
 
 <body style="background-color: #060F16; margin: 0; padding: 0;">

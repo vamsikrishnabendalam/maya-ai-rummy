@@ -1,4 +1,5 @@
 import 'dart:async';
+import '../../../../core/widgets/turn_banner.dart';
 import 'dart:math' as math;
 import 'package:flutter/material.dart' hide Card;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -21,7 +22,13 @@ import '../../models/table_models.dart';
 import '../../providers/multiplayer_providers.dart';
 import '../../utils/game_log_exporter.dart';
 import '../widgets/multiplayer_table_background.dart';
+import '../widgets/connection_issue_watcher.dart';
+import '../../../game/presentation/widgets/table_theme_picker.dart';
+import '../../../game/providers/table_theme_provider.dart';
 import '../widgets/multiplayer_opponents_layer.dart';
+import '../../voice/voice_chat_button.dart';
+import '../../voice/voice_chat_controller.dart';
+import '../../../../core/ads/ads_service.dart';
 
 class MultiplayerTableScreen extends ConsumerStatefulWidget {
   final String gameId;
@@ -33,8 +40,20 @@ class MultiplayerTableScreen extends ConsumerStatefulWidget {
 }
 
 class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen> with WidgetsBindingObserver {
+  // One watcher for both layouts, so rotating or resizing keeps its popup.
+  final _connectionWatcherKey = GlobalKey();
   Timer? _countdownTimer;
-  bool _hasShownResultDialog = false;
+  // C10: separate guards so a wrong-show dialog can never suppress the final
+  // game-over / return-to-lobby dialog.
+  String? _wrongShowDialogShownForRound; // '<gameId>:<round>'
+  String? _gameOverDialogShownForGameId;
+  bool _isExiting = false;
+  late final MultiplayerGameNotifier _gameNotifier;
+
+  void _watchCurrentGame() {
+    if (!mounted) return;
+    ref.read(multiplayerGameProvider.notifier).watchGame(widget.gameId);
+  }
 
   static const double _tableCardW = 68.0;
   static const double _tableCardH = 96.0;
@@ -43,10 +62,14 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
   @override
   void initState() {
     super.initState();
+    _gameNotifier = ref.read(multiplayerGameProvider.notifier);
     WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      ref.read(multiplayerGameProvider.notifier).watchGame(widget.gameId);
-      ref.read(multiplayerGameProvider.notifier).recordHeartbeat();
+      if (!mounted) return;
+      // Clear any stale Maya single-player UI state (reveal overlay, card
+      // animations) before the multiplayer table starts driving gameUIProvider.
+      ref.read(gameUIProvider.notifier).resetUI();
+      _watchCurrentGame();
     });
 
     int tickCount = 0;
@@ -54,7 +77,7 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
       if (!mounted) return;
       final state = ref.read(multiplayerGameProvider);
       final game = state.gameState;
-      if (game == null) return;
+      if (game == null || game.gameId != widget.gameId) return;
 
       tickCount++;
 
@@ -71,7 +94,18 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
         if (game.nextRoundStartTime != null && syncedNow.isAfter(game.nextRoundStartTime!)) {
           ref.read(multiplayerGameProvider.notifier).startNextRound();
         }
-      } else if (game.status == 'IN_PROGRESS') {
+      }
+
+      // S9: heartbeat in every non-COMPLETED status (IN_PROGRESS, DECLARING,
+      // ROUND_OVER) so declaring/round-over players are not marked disconnected.
+      if (!game.isCompleted && tickCount % 5 == 0) {
+        final currentUid = ref.read(authProvider)?.uid;
+        if (currentUid != null && game.players.any((p) => p.uid == currentUid)) {
+          ref.read(multiplayerGameProvider.notifier).recordHeartbeat();
+        }
+      }
+
+      if (game.status == 'IN_PROGRESS') {
         final currentUid = ref.read(authProvider)?.uid;
         final isSeated = currentUid != null && game.players.any((p) => p.uid == currentUid);
         if (!isSeated) return;
@@ -86,17 +120,23 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
           }
         }
 
-        // Heartbeat every 5 ticks
-        if (tickCount % 5 == 0) {
-          ref.read(multiplayerGameProvider.notifier).recordHeartbeat();
-        }
-
         // Check disconnections every 3 ticks
         if (tickCount % 3 == 0) {
           ref.read(multiplayerGameProvider.notifier).checkDisconnections();
         }
       }
     });
+  }
+
+  @override
+  void didUpdateWidget(covariant MultiplayerTableScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.gameId != oldWidget.gameId) {
+      unawaited(_gameNotifier.markDisconnected(gameId: oldWidget.gameId));
+      _wrongShowDialogShownForRound = null;
+      _gameOverDialogShownForGameId = null;
+      WidgetsBinding.instance.addPostFrameCallback((_) => _watchCurrentGame());
+    }
   }
 
   @override
@@ -108,7 +148,7 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
       }
       ref.read(multiplayerGameProvider.notifier).recordHeartbeat();
     } else if (state == AppLifecycleState.paused || state == AppLifecycleState.detached) {
-      ref.read(multiplayerGameProvider.notifier).markDisconnected();
+      unawaited(_gameNotifier.markDisconnected(gameId: widget.gameId));
     }
   }
 
@@ -116,7 +156,9 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _countdownTimer?.cancel();
-    ref.read(multiplayerGameProvider.notifier).markDisconnected();
+    unawaited(_gameNotifier.markDisconnected(gameId: widget.gameId));
+    // C12: stop the Firestore game/hand listeners once the table is gone.
+    _gameNotifier.stopWatching();
     super.dispose();
   }
 
@@ -135,11 +177,13 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
           children: [
             const Icon(Icons.leaderboard_rounded, color: AppColors.accent, size: 24),
             const SizedBox(width: 8),
-            const Text(
-              'TABLE SCOREBOARD',
-              style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold, letterSpacing: 1.0),
+            const Expanded(
+              child: Text(
+                'TABLE SCOREBOARD',
+                style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold, letterSpacing: 1.0),
+              ),
             ),
-            const Spacer(),
+            const SizedBox(width: 8),
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
               decoration: BoxDecoration(
@@ -333,15 +377,7 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
                 ),
                 onPressed: canExport
                     ? () async {
-                        final fileName = await GameLogExporter.downloadGameLogJson(game);
-                        if (ctx.mounted) {
-                          ScaffoldMessenger.of(ctx).showSnackBar(
-                            SnackBar(
-                              backgroundColor: const Color(0xFF1E3A2E),
-                              content: Text('Fair-play log downloaded: $fileName (copied to clipboard)'),
-                            ),
-                          );
-                        }
+                        await _downloadGameLog(ctx, game);
                       }
                     : () {
                         ScaffoldMessenger.of(ctx).showSnackBar(
@@ -455,9 +491,19 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
     }
 
     final res = await gameNotifier.declareWithCard(cardToDeclare);
-    if (res != null && mounted) {
-      if (res['isValid'] == false && !_hasShownResultDialog) {
-        _hasShownResultDialog = true;
+    if (!mounted) return;
+    if (MultiplayerGameNotifier.isBusyDeclareResult(res)) {
+      // C9: request was not sent (another action in flight) - not a success.
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Please wait…'), duration: Duration(seconds: 2)),
+      );
+      return;
+    }
+    if (res != null && res['isValid'] == false) {
+      final g = ref.read(multiplayerGameProvider).gameState;
+      final roundKey = '${g?.gameId ?? widget.gameId}:${g?.currentRound ?? 0}';
+      if (_wrongShowDialogShownForRound != roundKey) {
+        _wrongShowDialogShownForRound = roundKey;
         _showResultDialog(res);
       }
     }
@@ -466,16 +512,14 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
   void _showResultDialog(Map<String, dynamic> result) {
     final bool isAborted = result['isAborted'] == true;
     final bool isValid = result['isValid'] == true;
-    final results = (result['finalResults'] as List<dynamic>?) ?? [];
+    final rawResults = (result['finalResults'] as List<dynamic>?) ?? const [];
+    final results = rawResults.map((entry) => entry is MultiplayerFinalResult
+        ? entry
+        : MultiplayerFinalResult.fromJson(Map<String, dynamic>.from(entry as Map))).toList();
 
     final user = ref.read(authProvider);
     final myUid = user?.uid ?? '';
-    final winnerResult = results.firstWhere(
-      (r) => (r is Map ? r['isWinner'] == true : r.isWinner == true),
-      orElse: () => null,
-    );
-    final bool isMeWinner = winnerResult != null &&
-        (winnerResult is Map ? winnerResult['uid'] == myUid : winnerResult.uid == myUid);
+    final isMeWinner = results.any((entry) => entry.isWinner && entry.uid == myUid);
 
     IconData titleIcon = isMeWinner ? Icons.emoji_events : Icons.sentiment_dissatisfied_rounded;
     Color titleColor = isMeWinner ? Colors.amber : (isValid ? const Color(0xFFF59E0B) : Colors.redAccent);
@@ -494,6 +538,7 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
       context: context,
       barrierDismissible: false,
       builder: (ctx) => AlertDialog(
+        scrollable: true,
         backgroundColor: const Color(0xFF0F1E36),
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(18),
@@ -503,9 +548,11 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
           children: [
             Icon(titleIcon, color: titleColor, size: 28),
             const SizedBox(width: 10),
-            Text(
-              titleText,
-              style: TextStyle(color: titleColor, fontSize: 18, fontWeight: FontWeight.w900),
+            Expanded(
+              child: Text(
+                titleText,
+                style: TextStyle(color: titleColor, fontSize: 18, fontWeight: FontWeight.w900),
+              ),
             ),
           ],
         ),
@@ -522,41 +569,39 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
               const Text('FINAL SCORES:', style: TextStyle(color: AppColors.accent, fontSize: 12, fontWeight: FontWeight.bold)),
               const SizedBox(height: 8),
               ...results.map((r) {
-                final isWinner = r is Map ? (r['isWinner'] == true) : (r.isWinner == true);
-                final displayName = r is Map ? r['displayName'] : r.displayName;
-                final score = r is Map ? r['score'] : r.score;
+                final isWinner = r.isWinner;
                 return Padding(
                   padding: const EdgeInsets.symmetric(vertical: 3),
                   child: Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(
-                            '$displayName',
-                            style: TextStyle(
-                              color: isWinner ? Colors.greenAccent : Colors.white70,
-                              fontWeight: isWinner ? FontWeight.bold : FontWeight.normal,
-                            ),
-                          ),
-                          if (isWinner) ...[
-                            const SizedBox(width: 6),
-                            const Icon(Icons.emoji_events, color: Colors.amberAccent, size: 14),
-                            const SizedBox(width: 4),
-                            const Text(
-                              '(WINNER)',
-                              style: TextStyle(
-                                color: Colors.greenAccent,
-                                fontWeight: FontWeight.bold,
-                                fontSize: 12,
+                      Expanded(
+                        child: Row(
+                          children: [
+                            Flexible(
+                              child: Text(
+                                r.displayName,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: isWinner ? Colors.greenAccent : Colors.white70,
+                                  fontWeight: isWinner ? FontWeight.bold : FontWeight.normal,
+                                ),
                               ),
                             ),
+                            if (isWinner) ...[
+                              const SizedBox(width: 6),
+                              const Tooltip(
+                                message: 'Winner',
+                                child: Icon(Icons.emoji_events, color: Colors.amberAccent, size: 14),
+                              ),
+                            ],
                           ],
-                        ],
+                        ),
                       ),
+                      const SizedBox(width: 8),
                       Text(
-                        '$score pts',
+                        '${r.score} pts',
                         style: TextStyle(
                           color: isWinner ? Colors.greenAccent : Colors.amberAccent,
                           fontWeight: FontWeight.bold,
@@ -580,15 +625,7 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
             onPressed: () async {
               final game = ref.read(multiplayerGameProvider).gameState;
               if (game != null) {
-                final fileName = await GameLogExporter.downloadGameLogJson(game);
-                if (ctx.mounted) {
-                  ScaffoldMessenger.of(ctx).showSnackBar(
-                    SnackBar(
-                      backgroundColor: const Color(0xFF1E3A2E),
-                      content: Text('Downloaded: $fileName (copied to clipboard)'),
-                    ),
-                  );
-                }
+                await _downloadGameLog(ctx, game);
               }
             },
           ),
@@ -603,6 +640,7 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
               onPressed: () {
                 Navigator.pop(ctx);
                 context.go('/multiplayer');
+                if (isMatchOver) unawaited(AdsService.instance.maybeShowInterstitial());
               },
               child: const Text('Return to Lobby', style: TextStyle(color: Colors.white70)),
             ),
@@ -611,6 +649,7 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
               onPressed: () {
                 Navigator.pop(ctx);
                 context.go('/');
+                if (isMatchOver) unawaited(AdsService.instance.maybeShowInterstitial());
               },
               child: const Text('Home Screen', style: TextStyle(fontWeight: FontWeight.bold)),
             ),
@@ -749,15 +788,7 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
                     icon: const Icon(Icons.download_rounded, size: 14),
                     label: const Text('Audit Log', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
                     onPressed: () async {
-                      final fileName = await GameLogExporter.downloadGameLogJson(game);
-                      if (context.mounted) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            backgroundColor: const Color(0xFF1E3A2E),
-                            content: Text('Downloaded: $fileName (copied to clipboard)'),
-                          ),
-                        );
-                      }
+                      await _downloadGameLog(context, game);
                     },
                   ),
                   Builder(
@@ -863,13 +894,31 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
     );
   }
 
+  Future<void> _downloadGameLog(BuildContext context, MultiplayerGameState game) async {
+    try {
+      final fileName = await GameLogExporter.downloadGameLogJson(game);
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Game log ready: $fileName')),
+        );
+      }
+    } catch (_) {
+      if (context.mounted) {
+        final message = game.status == 'IN_PROGRESS'
+            ? 'Action logs are available after declaration or round completion.'
+            : 'The action log could not be exported.';
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+      }
+    }
+  }
+
   Widget _buildDeclarationBanner(MultiplayerGameState game, String myUid) {
     final isDeclarer = game.declaringPlayerId == myUid;
     final declarerName = game.declaringPlayerName ?? 'Opponent';
     final hasSubmitted = game.submittedPlayerUids.contains(myUid);
     final myPlayer = game.players.firstWhere((p) => p.uid == myUid,
         orElse: () => TablePlayer(uid: myUid, displayName: 'Player', photoURL: '', seatIndex: 0));
-    final isDroppedOrElim = myPlayer.status == 'DROPPED' || myPlayer.status == 'ELIMINATED';
+    final isDroppedOrElim = myPlayer.status != 'ACTIVE' && !isDeclarer;
 
     int remainingSeconds = 0;
     if (game.declarationDeadline != null) {
@@ -915,7 +964,9 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
                       : (isDroppedOrElim
                           ? (myPlayer.status == 'DROPPED'
                               ? 'YOU DROPPED FROM THIS ROUND (${myPlayer.score} PTS)'
-                              : 'YOU WERE ELIMINATED (${myPlayer.score} PTS)')
+                              : myPlayer.status == 'WRONG_SHOW'
+                                  ? 'WRONG SHOW (${game.maxPenalty} PTS)'
+                                  : 'YOU WERE ELIMINATED (${myPlayer.score} PTS)')
                           : '🔔 $declarerName HAS DECLARED!'),
                   style: TextStyle(
                     color: isDeclarer ? AppColors.accent : (isDroppedOrElim ? Colors.orangeAccent : Colors.amberAccent),
@@ -1066,6 +1117,74 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
     return "${currentTurnPlayer.displayName}'s turn...";
   }
 
+  int _remainingTurnSecondsFor(MultiplayerGameState game) =>
+      game.turnTimerSeconds == 0
+          ? 0
+          : (game.turnDeadline != null
+              ? game.turnDeadline!
+                  .difference(ref.read(multiplayerServiceProvider).syncedServerNow)
+                  .inSeconds
+                  .clamp(0, 99)
+              : game.turnTimerSeconds);
+
+  /// The big real-pixel "whose turn" banner (see TurnBanner).
+  Widget _buildMultiplayerTurnBanner({
+    required MultiplayerGameState game,
+    required String myUid,
+    required String toastMessage,
+    required int remainingTurnSeconds,
+    double scale = 1.0,
+  }) {
+    final isMyTurn = game.currentTurnPlayerId == myUid;
+    TurnBannerState state;
+    String headline;
+    String hint;
+    if (game.isGameOver || game.isCompleted) {
+      state = TurnBannerState.idle;
+      headline = 'MATCH OVER';
+      hint = 'See the final scorecard';
+    } else if (game.isRoundOver) {
+      state = TurnBannerState.idle;
+      headline = 'DEAL OVER';
+      hint = 'Next deal is starting…';
+    } else if (game.isDeclaring) {
+      state = TurnBannerState.alert;
+      final who = game.declaringPlayerName ?? 'Opponent';
+      headline = '${who.toUpperCase()} DECLARED';
+      hint = 'Arrange your melds and submit';
+    } else if (toastMessage.startsWith('You dropped')) {
+      state = TurnBannerState.idle;
+      headline = 'YOU DROPPED';
+      hint = 'Waiting for the next deal';
+    } else if (isMyTurn) {
+      state = TurnBannerState.mine;
+      headline = 'YOUR TURN';
+      if (toastMessage.contains('Tap Closed Deck')) {
+        hint = 'Draw from Closed Deck or Open Pile';
+      } else if (toastMessage.contains('cannot be discarded')) {
+        hint = "Open-pile card can't be discarded";
+      } else if (toastMessage.startsWith('Card selected')) {
+        hint = 'Tap Discard, or Finish to declare';
+      } else {
+        hint = 'Pick 1 card to discard';
+      }
+    } else {
+      state = TurnBannerState.opponent;
+      final p = game.players.where((p) => p.uid == game.currentTurnPlayerId);
+      final name = p.isEmpty ? 'Opponent' : p.first.displayName;
+      final parts = TurnBanner.splitMessage('', isMine: false, opponentName: name);
+      headline = parts.headline;
+      hint = 'Waiting for their move…';
+    }
+    return TurnBanner(
+      headline: headline,
+      hint: hint,
+      state: state,
+      secondsLeft: game.turnTimerSeconds == 0 ? 0 : remainingTurnSeconds,
+      scale: scale,
+    );
+  }
+
   Widget _buildMultiplayerToastPill(String message) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3.5),
@@ -1195,7 +1314,14 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
 
   @override
   Widget build(BuildContext context) {
+    final tableTheme = ref.watch(tableThemeProvider);
     final user = ref.watch(authProvider);
+    ref.listen(authProvider, (old, current) {
+      // C14: never mutate another provider synchronously inside a listener.
+      if (old?.uid != current?.uid && current != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) => _watchCurrentGame());
+      }
+    });
     final tableState = ref.watch(multiplayerGameProvider);
     final game = tableState.gameState;
     final notifier = ref.read(multiplayerGameProvider.notifier);
@@ -1203,20 +1329,16 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
     // Realtime game completion listener: triggers final scoreboard dialog for all connected players
     ref.listen<MultiplayerGameTableState>(multiplayerGameProvider, (prev, next) {
       final g = next.gameState;
-      final prevG = prev?.gameState;
-      if (g != null && (prevG == null || g.currentRound > prevG.currentRound)) {
-        if (!g.isGameOver) {
-          _hasShownResultDialog = false;
-        }
-      }
-      if (g != null && g.isGameOver && !_hasShownResultDialog) {
-        _hasShownResultDialog = true;
+      if (g != null && g.gameId == widget.gameId && g.isGameOver &&
+          _gameOverDialogShownForGameId != g.gameId) {
+        _gameOverDialogShownForGameId = g.gameId;
         final wasAbortedByHost = g.actionLog.any((a) => a['type'] == 'HOST_ENDED_GAME');
         final wrongShowLog = g.actionLog.lastWhere(
           (a) => a['type'] == 'DECLARE_INVALID',
           orElse: () => <String, dynamic>{},
         );
-        final hasWrongShow = wrongShowLog.isNotEmpty;
+        final lastAction = g.actionLog.length >= 2 ? g.actionLog[g.actionLog.length - 2]['type'] : null;
+        final hasWrongShow = wrongShowLog.isNotEmpty && lastAction == 'DECLARE_INVALID';
         final wrongShowPlayerId = wrongShowLog['playerId'];
         final myUid = user?.uid ?? '';
         final isMeWrongShow = myUid.isNotEmpty && wrongShowPlayerId == myUid;
@@ -1230,22 +1352,22 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
           message = 'The table host ended the match before completion. Match cancelled with 0 points for all players.';
         } else if (hasWrongShow) {
           if (isMeWrongShow) {
-            message = 'Wrong Show! Your declaration was invalid and you were penalized 80 points. ${winnerPlayer.displayName} wins the match!';
+            message = 'Wrong Show! Your declaration was invalid and you were penalized ${g.maxPenalty} points. ${winnerPlayer.displayName} wins the match.';
           } else {
-            message = 'Opponent Wrong Show! An invalid declaration occurred (80 pts penalty). You win the match with 0 points!';
+            message = 'An invalid declaration incurred a ${g.maxPenalty}-point penalty. ${winnerPlayer.displayName} wins the match.';
           }
         } else {
-          message = '${g.declaringPlayerName ?? winnerPlayer.displayName} won the match with 0 points!';
+          message = g.winnerPlayerId == null ? 'The match ended without a winner.' : '${winnerPlayer.displayName} won the match.';
         }
 
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) {
+          if (mounted && g.gameId == widget.gameId) {
             _showResultDialog({
               'isValid': !isMeWrongShow && !wasAbortedByHost,
               'isAborted': wasAbortedByHost,
               'hasWrongShow': hasWrongShow,
               'message': message,
-              'finalResults': g.finalResults.map((r) => r.toJson()).toList(),
+              'finalResults': g.finalResults,
             });
           }
         });
@@ -1265,16 +1387,19 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
       );
     }
 
-    if (game == null) {
-      return const Scaffold(
-        backgroundColor: Color(0xFF081220),
+    if (game == null || game.gameId != widget.gameId) {
+      final error = tableState.statusMessage;
+      return Scaffold(
+        backgroundColor: const Color(0xFF081220),
         body: Center(
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              CircularProgressIndicator(color: AppColors.accent),
-              SizedBox(height: 14),
-              Text('Connecting to Multiplayer Table...', style: TextStyle(color: Colors.white, fontSize: 14)),
+              if (error == null) const CircularProgressIndicator(color: AppColors.accent),
+              const SizedBox(height: 14),
+              Text(error ?? 'Connecting to Multiplayer Table...', style: const TextStyle(color: Colors.white, fontSize: 14)),
+              if (error != null)
+                TextButton(onPressed: _watchCurrentGame, child: const Text('Retry')),
             ],
           ),
         ),
@@ -1324,8 +1449,8 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
     }
 
     final myPlayer = game.players.firstWhere((p) => p.uid == user.uid, orElse: () => TablePlayer(uid: user.uid, displayName: 'Player', photoURL: '', seatIndex: 0));
-    final isDropped = myPlayer.status == 'DROPPED';
-    final isMyTurn = !isDropped && game.isMyTurn(user.uid);
+    final isDropped = myPlayer.status != 'ACTIVE';
+    final isMyTurn = !isDropped && game.status == 'IN_PROGRESS' && game.isMyTurn(user.uid);
 
     final totalCardsInHand = tableState.cardGroups.fold<int>(0, (sum, g) => sum + g.cards.length);
     final has14Cards = totalCardsInHand >= 14 || game.myHand.length >= 14 || tableState.hasDrawnThisTurn;
@@ -1348,6 +1473,14 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
     final size = MediaQuery.of(context).size;
     final isLandscape = size.width > size.height;
     final isDesktop = Responsive.isDesktop(context) || size.width >= 1024;
+    // The table canvas shrinks with the window (fit inside 1754x896), so the
+    // hand shrinks with it: full size from a 1600x920 window up, never below
+    // 55%. Laid out wider by the same factor so it still fills the width.
+    final handTrayWidth = isDesktop ? 1440.0 : (Responsive.isTablet(context) ? 1120.0 : 960.0);
+    final handScale = math
+        .min(1.0, math.min(size.width / (handTrayWidth + 160), size.height / 920))
+        .clamp(0.55, 1.0);
+    final handLayoutWidth = math.min(handTrayWidth, size.width / handScale);
     final isFirstDrop = game.isPlayerFirstDrop(myUid, hasDrawnThisTurn: tableState.hasDrawnThisTurn);
     final dropPenalty = isFirstDrop ? game.firstDropPenalty : game.middleDropPenalty;
     final canDrop = !game.isDeclaring && !game.isGameOver && !game.isCompleted && !game.isRoundOver && !tableState.isHandLocked && isMyTurn && isDrawPhase && !isDropped;
@@ -1362,11 +1495,8 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
       isDropped: isDropped,
     );
 
-    final int remainingTurnSeconds = game.turnTimerSeconds == 0
-        ? 0
-        : (game.turnDeadline != null
-            ? game.turnDeadline!.difference(ref.read(multiplayerServiceProvider).syncedServerNow).inSeconds.clamp(0, 99)
-            : game.turnTimerSeconds);
+    final int remainingTurnSeconds = _remainingTurnSecondsFor(game);
+    final voice = ref.watch(voiceChatProvider);
 
     final Card? wildJoker = (game.hasPlayerOpenedJoker(user.uid) || !game.isClosedJoker) ? game.openJoker : null;
     final int activeCapacity = (game.status == 'IN_PROGRESS' || game.status == 'DECLARING' || game.status == 'COMPLETED')
@@ -1385,6 +1515,15 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
             child: Stack(
               clipBehavior: Clip.none,
               children: [
+                // 0. The table art, painted in canvas space so the chairs
+                // line up with the seated avatars on every screen shape.
+                Positioned.fill(
+                  child: MultiplayerTableArt(
+                    players: activeCapacity,
+                    theme: tableTheme,
+                  ),
+                ),
+
                 // 1. LAYER 1: 3D PERSPECTIVE WARPED TABLE SURFACE (THE FLAT CARDS)
                 Positioned.fill(
                   child: RepaintBoundary(
@@ -1514,6 +1653,9 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
                     currentTurnPlayerId: game.currentTurnPlayerId,
                     dealerPlayerId: game.dealerPlayerId,
                     remainingTurnSeconds: remainingTurnSeconds,
+                    theme: tableTheme,
+                    speakingUids: voice.speaking,
+                    voiceMutedUids: voice.mutedByMe,
                     onOpponentTap: myPlayer.isHost && game.status == 'IN_PROGRESS'
                         ? (p) => _showKickPlayerFromGameDialog(context, p)
                         : null,
@@ -1530,7 +1672,8 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
     if (isMobileLandscape) {
       return Scaffold(
         backgroundColor: Colors.transparent,
-        body: MultiplayerTableBackground(
+        body: ConnectionIssueWatcher(key: _connectionWatcherKey, gameId: game.gameId, onRetry: _watchCurrentGame, enabled: !game.isCompleted && !game.isGameOver, child: MultiplayerTableBackground(
+          theme: tableTheme,
           maxPlayers: activeCapacity,
           child: _buildMobileLandscapeLayout(
             context,
@@ -1555,13 +1698,14 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
             opponents: opponents,
             myPlayer: myPlayer,
           ),
-        ),
+        )),
       );
     }
 
     return Scaffold(
       backgroundColor: const Color(0xFF09141A),
-      body: MultiplayerTableBackground(
+      body: ConnectionIssueWatcher(key: _connectionWatcherKey, gameId: game.gameId, onRetry: _watchCurrentGame, enabled: !game.isCompleted && !game.isGameOver, child: MultiplayerTableBackground(
+        theme: tableTheme,
         maxPlayers: activeCapacity,
         child: Stack(
           children: [
@@ -1591,20 +1735,24 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
             // 3. Declaration Banner (when a player declares)
             if (game.isDeclaring)
               Positioned(
-                top: 56,
+                top: MediaQuery.sizeOf(context).width < _wideHudMinWidth ? 86 : 128,
                 left: 0,
                 right: 0,
                 child: _buildDeclarationBanner(game, myUid),
               ),
 
             // 4. Player 13-Card Hand Tray (Pinned to literal bottom: 2 of screen)
+            // Laid out at full size, then scaled with the window like the
+            // table, so the hand never climbs over the center pile.
             Positioned(
-              left: 0,
-              right: 0,
+              left: (size.width - handLayoutWidth) / 2,
+              width: handLayoutWidth,
               bottom: 2,
-              child: Center(
+              child: Transform.scale(
+                scale: handScale,
+                alignment: Alignment.bottomCenter,
                 child: SizedBox(
-                  width: isDesktop ? 1440 : (Responsive.isTablet(context) ? 1120 : 960),
+                  width: handLayoutWidth,
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
@@ -1665,7 +1813,7 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
                         hasSecondLife: notifier.hasSecondLife,
                         points: tableState.currentScore,
                         isMyTurn: isMyTurn,
-                        turnSeconds: remainingTurnSeconds,
+                        turnSeconds: game.turnTimerSeconds == 0 ? null : remainingTurnSeconds,
                         instructionText: toastMessage,
                       ),
                     ],
@@ -1673,6 +1821,18 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
                 ),
               ),
             ),
+
+            // 4b. Table voice chat (voice only)
+            if (game.tableId.isNotEmpty)
+              Positioned(
+                left: isDesktop ? 52 : 20,
+                bottom: isDesktop ? 230 : 200,
+                child: VoiceChatButton(
+                  tableId: game.tableId,
+                  myUid: myUid,
+                  players: game.players,
+                ),
+              ),
 
             // 5. Left Action Controls: Drop, Sort Hand, AI Group
             Positioned(
@@ -1717,16 +1877,17 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
             ),
 
             // 9. Secret Joker Reveal Animation Layer (Gold Particles & Card Flip)
-            if (ref.watch(gameUIProvider).showSecretJokerReveal && ref.watch(gameUIProvider).secretJokerCard != null)
+            if (ref.watch(gameUIProvider).showSecretJokerReveal && ref.watch(gameUIProvider).secretJokerCard != null &&
+                notifier.pendingJokerReveal == ref.watch(gameUIProvider).secretJokerCard)
               Positioned.fill(
                 child: SecretJokerRevealOverlay(
                   wildJoker: ref.watch(gameUIProvider).secretJokerCard!,
-                  onDismiss: () => ref.read(gameUIProvider.notifier).dismissSecretJokerReveal(),
+                  onDismiss: () => notifier.dismissJokerReveal(),
                 ),
               ),
           ],
         ),
-      ),
+      )),
     );
   }
 
@@ -2140,9 +2301,11 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
                   ]
                 : null,
           ),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
               Icon(
                 Icons.emoji_events_rounded,
                 color: active ? const Color(0xFFFBBF24) : const Color(0xFFFBBF24).withValues(alpha: 0.6),
@@ -2167,7 +2330,8 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
                   color: active ? const Color(0xFFFDE68A).withValues(alpha: 0.8) : Colors.white38,
                 ),
               ),
-            ],
+              ],
+            ),
           ),
         ),
       );
@@ -2208,6 +2372,8 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
     return buildSlotContainer(false);
   }
 
+  static const _wideHudMinWidth = 1680.0;
+
   Widget _buildTopHudBar(
     BuildContext context, {
     required MultiplayerGameState game,
@@ -2225,7 +2391,23 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
     final isLockedJoker = game.isClosedJoker && !game.hasPlayerOpenedJoker(user.uid);
     final isHost = game.players.any((p) => p.uid == myUid && p.isHost);
 
-    return Container(
+    if (size.width < _wideHudMinWidth) {
+      final player = game.players.firstWhere((player) => player.uid == myUid);
+      return CompactTableHeader(
+        detail: '${game.gameMode} · #${game.roomCode}',
+        status: toastMessage,
+        players: game.playerCount,
+        onMenu: () => _showMobileMultiplayerMenu(context, ref, game, player),
+        banner: _buildMultiplayerTurnBanner(
+          game: game,
+          myUid: myUid,
+          toastMessage: toastMessage,
+          remainingTurnSeconds: _remainingTurnSecondsFor(game),
+        ),
+      );
+    }
+
+    final bar = Container(
       padding: EdgeInsets.only(
         top: MediaQuery.of(context).padding.top + (isDesktop ? 6 : 4),
         bottom: isDesktop ? 8 : 5,
@@ -2366,6 +2548,7 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
                     SizedBox(width: isDesktop ? 8 : 5),
                   ],
 
+                  TableThemeButton(players: game.playerCount),
                   // Scoreboard
                   InkWell(
                     onTap: () => _showScoreboardModal(context, game),
@@ -2410,15 +2593,7 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
                   // Logs
                   InkWell(
                     onTap: () async {
-                      final fileName = await GameLogExporter.downloadGameLogJson(game);
-                      if (context.mounted) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            backgroundColor: const Color(0xFF1E3A2E),
-                            content: Text('Fair-play log downloaded: $fileName (copied to clipboard)'),
-                          ),
-                        );
-                      }
+                      await _downloadGameLog(context, game);
                     },
                     borderRadius: BorderRadius.circular(16),
                     child: Container(
@@ -2544,13 +2719,27 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
               ),
             ],
           ),
-
-          // Exactly Center-Screen Toast Guidance Pill
-          Center(
-            child: _buildToastPill(toastMessage, isDesktop: isDesktop),
-          ),
         ],
       ),
+    );
+
+    // The turn banner hangs just below the bar, so it never covers the
+    // bar's own pills and buttons.
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        bar,
+        const SizedBox(height: 8),
+        IgnorePointer(
+          child: _buildMultiplayerTurnBanner(
+            game: game,
+            myUid: myUid,
+            toastMessage: toastMessage,
+            remainingTurnSeconds: _remainingTurnSecondsFor(game),
+            scale: 1.1,
+          ),
+        ),
+      ],
     );
   }
 
@@ -3302,7 +3491,7 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
           ],
         ),
         content: const Text(
-          'Are you sure you want to leave this multiplayer table? If the match is in progress, you will receive a drop penalty.',
+          'Are you sure you want to leave this table? If the match is in progress you forfeit it: you are out of the match and any entry fee is lost.',
           style: TextStyle(
             color: AppColors.textSecondary,
             fontSize: 13.5,
@@ -3329,9 +3518,21 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
       ),
     );
 
-    if (shouldExit == true && mounted) {
-      context.go('/multiplayer');
+    if (shouldExit != true || !mounted || _isExiting) return;
+    _isExiting = true;
+    // C12: honour the dialog's promise - drop (own turn, before drawing) and/or
+    // tell the server we are leaving, then stop watching the game.
+    // Leave immediately; the server calls finish in the background (each is
+    // bounded by its own timeout), so a slow network never traps the player.
+    final game = ref.read(multiplayerGameProvider).gameState;
+    final notifier = _gameNotifier;
+    if (game != null && game.gameId == widget.gameId && !game.isCompleted) {
+      unawaited(notifier.leaveGame());
+    } else {
+      notifier.stopWatching();
     }
+    if (!mounted) return;
+    GoRouter.of(this.context).go('/multiplayer');
   }
 
 
@@ -3553,6 +3754,89 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
     final totalCardsInHand = tableState.cardGroups.fold<int>(0, (sum, g) => sum + g.cards.length);
     final has14Cards = totalCardsInHand >= 14 || game.myHand.length >= 14 || tableState.hasDrawnThisTurn;
 
+    final canvas = _buildMobileLandscapeCanvas(
+      context, ref,
+      game: game, tableState: tableState, notifier: notifier, user: user,
+      toastMessage: toastMessage, isMyTurn: isMyTurn, isDrawPhase: isDrawPhase,
+      isDiscardPhase: isDiscardPhase, remainingTurnSeconds: remainingTurnSeconds,
+      wildJoker: wildJoker, canDrop: canDrop, dropPenalty: dropPenalty,
+      isFirstDrop: isFirstDrop, canDiscard: canDiscard, canDeclare: canDeclare,
+      myUid: myUid, activeCapacity: activeCapacity, opponents: opponents,
+      myPlayer: myPlayer, uiState: uiState, modeLabel: modeLabel,
+      turnPlayer: turnPlayer, has14Cards: has14Cards,
+    );
+
+    // Banner in real pixels over the top gap of the scaled canvas (see the
+    // Maya table): readable on every phone, clear of the side buttons.
+    return SafeArea(
+      top: false,
+      bottom: false,
+      child: LayoutBuilder(builder: (context, box) {
+        final sc = (box.maxWidth / 1024.0) < (box.maxHeight / 491.0)
+            ? box.maxWidth / 1024.0
+            : box.maxHeight / 491.0;
+        final offX = (box.maxWidth - 1024.0 * sc) / 2;
+        final offY = (box.maxHeight - 491.0 * sc) / 2;
+        return Stack(
+          children: [
+            Positioned.fill(child: canvas),
+            if (game.tableId.isNotEmpty)
+              Positioned(
+                right: 10,
+                top: box.maxHeight * 0.30,
+                child: VoiceChatButton(
+                  tableId: game.tableId,
+                  myUid: myUid,
+                  players: game.players,
+                  compact: true,
+                ),
+              ),
+            Positioned(
+              left: offX + 172 * sc,
+              width: 600 * sc,
+              top: (offY - 24 + 4 * sc).clamp(2.0, double.infinity),
+              child: Center(
+                child: _buildMultiplayerTurnBanner(
+                  game: game,
+                  myUid: myUid,
+                  toastMessage: toastMessage,
+                  remainingTurnSeconds: remainingTurnSeconds,
+                ),
+              ),
+            ),
+          ],
+        );
+      }),
+    );
+  }
+
+  Widget _buildMobileLandscapeCanvas(
+    BuildContext context,
+    WidgetRef ref, {
+    required MultiplayerGameState game,
+    required MultiplayerGameTableState tableState,
+    required MultiplayerGameNotifier notifier,
+    required dynamic user,
+    required String toastMessage,
+    required bool isMyTurn,
+    required bool isDrawPhase,
+    required bool isDiscardPhase,
+    required int remainingTurnSeconds,
+    required Card? wildJoker,
+    required bool canDrop,
+    required int dropPenalty,
+    required bool isFirstDrop,
+    required bool canDiscard,
+    required bool canDeclare,
+    required String myUid,
+    required int activeCapacity,
+    required List<TablePlayer> opponents,
+    required TablePlayer myPlayer,
+    required GameUIState uiState,
+    required String modeLabel,
+    required TablePlayer turnPlayer,
+    required bool has14Cards,
+  }) {
     return Center(
       child: AspectRatio(
         aspectRatio: 1024.0 / 491.0,
@@ -3565,9 +3849,21 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
             child: Stack(
               clipBehavior: Clip.none,
               children: [
+                // 0. Table art in canvas space (see the desktop canvas).
+                Positioned.fill(
+                  child: MultiplayerTableArt(
+                    players: activeCapacity,
+                    theme: ref.watch(tableThemeProvider),
+                    isMobile: true,
+                  ),
+                ),
+
                 // 1. LAYER 1: MULTIPLAYER OPPONENTS LAYER (Armchair seated opponents 2P to 6P)
                 Positioned.fill(
                   child: MultiplayerOpponentsLayer(
+                    theme: ref.watch(tableThemeProvider),
+                    speakingUids: ref.watch(voiceChatProvider).speaking,
+                    voiceMutedUids: ref.watch(voiceChatProvider).mutedByMe,
                     maxPlayers: activeCapacity,
                     opponents: opponents,
                     currentTurnPlayerId: game.currentTurnPlayerId,
@@ -3863,7 +4159,7 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
                           Align(
                             alignment: Alignment.centerRight,
                             child: Text(
-                              'DEADWOOD: ${tableState.currentScore} PTS',
+                              'PENALTY: ${tableState.currentScore} PTS',
                               style: GoogleFonts.outfit(
                                 fontSize: 9.5,
                                 fontWeight: FontWeight.w800,
@@ -3877,44 +4173,7 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
                   ),
                 ),
 
-                // 5. Center Toast Banner
-                Positioned(
-                  left: 334,
-                  top: 12,
-                  child: Container(
-                    height: 30,
-                    padding: const EdgeInsets.symmetric(horizontal: 14),
-                    decoration: BoxDecoration(
-                      gradient: const LinearGradient(
-                        colors: [Color(0xF00E1828), Color(0xF016263E)],
-                      ),
-                      borderRadius: BorderRadius.circular(20),
-                      border: Border.all(color: const Color(0x99F2CA50), width: 1.5),
-                      boxShadow: [
-                        BoxShadow(
-                          color: Colors.black.withValues(alpha: 0.6),
-                          blurRadius: 10,
-                          offset: const Offset(0, 3),
-                        ),
-                      ],
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const Icon(Icons.auto_awesome_rounded, color: Color(0xFFF2CA50), size: 13),
-                        const SizedBox(width: 6),
-                        Text(
-                          toastMessage,
-                          style: GoogleFonts.outfit(
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w700,
-                            color: const Color(0xFFFFFBEB),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
+                // 5. (Turn banner is drawn outside the canvas.)
 
                 // 6. Declaration Banner (when active)
                 if (game.isDeclaring)
@@ -4316,11 +4575,12 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
                 ),
 
                 // 14. Secret Joker Reveal Animation Layer (Gold Particles & Card Flip)
-                if (uiState.showSecretJokerReveal && uiState.secretJokerCard != null)
+                if (uiState.showSecretJokerReveal && uiState.secretJokerCard != null &&
+                    notifier.pendingJokerReveal == uiState.secretJokerCard)
                   Positioned.fill(
                     child: SecretJokerRevealOverlay(
                       wildJoker: uiState.secretJokerCard!,
-                      onDismiss: () => ref.read(gameUIProvider.notifier).dismissSecretJokerReveal(),
+                      onDismiss: () => notifier.dismissJokerReveal(),
                     ),
                   ),
               ],
@@ -4923,6 +5183,7 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
               child: Material(
                 color: Colors.transparent,
                 child: Container(
+                  constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(ctx).height - 60),
                   width: 215,
                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
                   decoration: BoxDecoration(
@@ -4945,27 +5206,34 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
                       ),
                     ],
                   ),
-                  child: Column(
+                  child: SingleChildScrollView(
+                    child: Column(
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       Row(
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
-                          Row(
-                            children: [
-                              const Icon(Icons.menu_rounded, color: Color(0xFFF2CA50), size: 15),
-                              const SizedBox(width: 6),
-                              Text(
-                                'ROYAL GAME MENU',
-                                style: GoogleFonts.cinzel(
-                                  color: const Color(0xFFF2CA50),
-                                  fontSize: 11.5,
-                                  fontWeight: FontWeight.w900,
-                                  letterSpacing: 0.8,
+                          Expanded(
+                            child: Row(
+                              children: [
+                                const Icon(Icons.menu_rounded, color: Color(0xFFF2CA50), size: 15),
+                                const SizedBox(width: 6),
+                                Flexible(
+                                  child: Text(
+                                    'GAME MENU',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: GoogleFonts.cinzel(
+                                      color: const Color(0xFFF2CA50),
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w900,
+                                      letterSpacing: 0.8,
+                                    ),
+                                  ),
                                 ),
-                              ),
-                            ],
+                              ],
+                            ),
                           ),
                           InkWell(
                             onTap: () => Navigator.of(ctx).pop(),
@@ -4999,20 +5267,21 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
                         },
                       ),
                       _buildMobileMenuButton(
+                        icon: Icons.palette_outlined,
+                        iconColor: AppColors.accent,
+                        title: 'Table theme',
+                        onTap: () {
+                          Navigator.of(ctx).pop();
+                          showTableThemePicker(context, players: game.playerCount);
+                        },
+                      ),
+                      _buildMobileMenuButton(
                         icon: Icons.history_edu_rounded,
                         iconColor: const Color(0xFFA78BFA),
                         title: 'Action Logs',
                         onTap: () async {
                           Navigator.of(ctx).pop();
-                          final fileName = await GameLogExporter.downloadGameLogJson(game);
-                          if (context.mounted) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                backgroundColor: const Color(0xFF1E3A2E),
-                                content: Text('Fair-play log downloaded: $fileName (copied to clipboard)'),
-                              ),
-                            );
-                          }
+                          await _downloadGameLog(context, game);
                         },
                       ),
                       if (isHost && !game.isCompleted) ...[
@@ -5047,6 +5316,7 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
                         },
                       ),
                     ],
+                    ),
                   ),
                 ),
               ),
@@ -5068,8 +5338,8 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
       onTap: onTap,
       borderRadius: BorderRadius.circular(8),
       child: Container(
-        height: 36,
-        padding: const EdgeInsets.symmetric(horizontal: 10),
+        constraints: const BoxConstraints(minHeight: 36),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
         margin: const EdgeInsets.symmetric(vertical: 2.5),
         decoration: BoxDecoration(
           color: isDestructive ? const Color(0x22EF4444) : const Color(0x18FFFFFF),
@@ -5083,13 +5353,15 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
           children: [
             Icon(icon, color: iconColor, size: 16),
             const SizedBox(width: 10),
-            Text(
-              title,
-              style: GoogleFonts.outfit(
-                color: isDestructive ? const Color(0xFFFCA5A5) : Colors.white,
-                fontSize: 12.5,
-                fontWeight: FontWeight.w700,
-                letterSpacing: 0.3,
+            Expanded(
+              child: Text(
+                title,
+                style: GoogleFonts.outfit(
+                  color: isDestructive ? const Color(0xFFFCA5A5) : Colors.white,
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 0.3,
+                ),
               ),
             ),
           ],
@@ -5157,9 +5429,9 @@ class _MultiplayerTableScreenState extends ConsumerState<MultiplayerTableScreen>
               _buildRuleRow('Game Mode', game.gameMode),
               _buildRuleRow('First Drop Penalty', '${game.firstDropPenalty} pts'),
               _buildRuleRow('Middle Drop Penalty', '${game.middleDropPenalty} pts'),
-              _buildRuleRow('Full Count Cap', '80 pts'),
+              _buildRuleRow('Full Count Cap', '${game.maxPenalty} pts'),
               _buildRuleRow('Joker Mode', game.isClosedJoker ? 'Closed Joker (Life Required)' : 'Open Joker'),
-              _buildRuleRow('Turn Timer', '${game.turnTimerSeconds} seconds'),
+              _buildRuleRow('Turn Timer', game.turnTimerSeconds == 0 ? 'No limit' : '${game.turnTimerSeconds} seconds'),
             ],
           ),
         ),

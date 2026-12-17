@@ -8,7 +8,7 @@ import '../../../../core/utils/responsive.dart';
 /// - Bottom Row:
 ///   - Left: "Your Hand:" with verified "1st Life" and "2nd Life" status pills
 ///   - Center: Turn status countdown timer pill
-///   - Right: "Deadwood: X pts" badge in error-container / victory emerald
+///   - Right: the whole-hand penalty badge
 class RoyalLifeChecklistBar extends StatelessWidget {
   final bool hasFirstLife;
   final bool hasSecondLife;
@@ -107,8 +107,11 @@ class RoyalLifeChecklistBar extends StatelessWidget {
               ),
             ),
           ],
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 8,
+            runSpacing: 4,
             children: [
               // 1. Left: Your Hand + 1st Life + 2nd Life
               Row(
@@ -237,7 +240,7 @@ class RoyalLifeChecklistBar extends StatelessWidget {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       Icon(
-                        (turnSeconds == null || turnSeconds == 0)
+                        turnSeconds == null
                             ? Icons.all_inclusive_rounded
                             : Icons.timer_outlined,
                         size: isDesktop ? 13 : 10,
@@ -247,7 +250,7 @@ class RoyalLifeChecklistBar extends StatelessWidget {
                       ),
                       const SizedBox(width: 4),
                       Text(
-                        (turnSeconds == null || turnSeconds == 0)
+                        turnSeconds == null
                             ? 'NO LIMIT • YOUR TURN'
                             : '${turnSeconds}s YOUR TURN',
                         style: GoogleFonts.jetBrainsMono(
@@ -262,12 +265,12 @@ class RoyalLifeChecklistBar extends StatelessWidget {
                   ),
                 ),
 
-              // 3. Right: Deadwood Points Pill
+              // 3. Right: Whole-hand penalty
               Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Text(
-                    'DEADWOOD:',
+                    'PENALTY:',
                     style: GoogleFonts.outfit(
                       color: const Color(0xFFD0C5AF),
                       fontSize: labelFont,

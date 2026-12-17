@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'dart:async';
 import 'dart:convert';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -158,12 +159,14 @@ class GameTableState {
 
 /// Main game state notifier — manages engine state, card grouping, selection, discard, declaration, settings, and scorecards.
 class GameTableNotifier extends StateNotifier<GameTableState> {
-  late GameEngine _engine;
+  // Ready before the first deal, so no action can hit an uninitialised engine.
+  GameEngine _engine = GameEngine();
   final Ref _ref;
   int _groupIdCounter = 0;
   final BotStrategyEngine _botStrategy = BotStrategyEngine();
   OpponentThreatTracker _opponentThreatTracker = OpponentThreatTracker();
   Timer? _turnCountdownTimer;
+  int _dealGeneration = 0;
 
   GameTableNotifier(this._ref)
       : super(GameTableState(
@@ -177,10 +180,29 @@ class GameTableNotifier extends StateNotifier<GameTableState> {
             phase: GamePhase.WAITING,
           ),
           cardGroups: [],
-        )) {
-    Future.microtask(() {
-      startNewGame();
-    });
+        ));
+
+  /// True after the table screen closes. Stops the clock and Maya until the
+  /// next deal, so no hidden game keeps playing in the background.
+  bool _suspended = false;
+  bool get isSuspended => _suspended;
+
+  /// The table needs a fresh deal when it opens (never dealt, or abandoned).
+  bool get needsDeal =>
+      _suspended || state.gameState.phase == GamePhase.WAITING;
+
+  /// Each table screen that opens takes ownership; a screen that closes late
+  /// (its pop animation still running while a new table opens) must not
+  /// suspend the new game.
+  int _screenOwner = 0;
+  int attachScreen() => ++_screenOwner;
+  bool isScreenOwner(int owner) => owner == _screenOwner;
+
+  void suspend({int? owner}) {
+    if (owner != null && owner != _screenOwner) return;
+    _suspended = true;
+    _dealGeneration++; // invalidates Maya's pending delayed moves
+    _turnCountdownTimer?.cancel();
   }
 
   // --------------- Getters ---------------
@@ -208,11 +230,22 @@ class GameTableNotifier extends StateNotifier<GameTableState> {
           state.selectedCard != state.gameState.cardDrawnFromOpenThisTurn);
 
   bool get canDiscardAndDeclare =>
-      isHumanTurn &&
-      isDiscardPhase &&
       state.selectedCard != null &&
-      !state.isRoundOver &&
-      !state.isAwaitingHumanDeclarationShow;
+      canFinishWith(state.selectedCard);
+
+  bool canFinishWith(Card? finishCard) {
+    if (!isHumanTurn || !isDiscardPhase || state.isRoundOver ||
+        state.isHandLocked || state.isAwaitingHumanDeclarationShow) {
+      return false;
+    }
+    final hand = humanPlayer.hand.toSet();
+    final groupedCards = _allGroupedCards();
+    return hand.length == 14 &&
+        groupedCards.length == hand.length &&
+        groupedCards.toSet().length == hand.length &&
+        groupedCards.every(hand.contains) &&
+        (finishCard == null || hand.contains(finishCard));
+  }
 
   Player get humanPlayer {
     return state.gameState.players.firstWhere(
@@ -344,6 +377,23 @@ class GameTableNotifier extends StateNotifier<GameTableState> {
     _turnCountdownTimer?.cancel();
   }
 
+  bool _turnTimerPaused = false;
+
+  /// Freezes the human's turn clock while a menu or dialog covers the table,
+  /// and resumes it with the same seconds left once the table is visible.
+  void setTurnTimerPaused(bool paused) {
+    if (paused == _turnTimerPaused) return;
+    _turnTimerPaused = paused;
+    if (paused) {
+      _turnCountdownTimer?.cancel();
+    } else if (mounted &&
+        isHumanTurn &&
+        !state.isRoundOver &&
+        state.gameSettings.turnTimerSeconds > 0) {
+      _startTurnCountdown(reset: false);
+    }
+  }
+
   // --------------- Game Action Logging & Export ---------------
 
   void _logAction({
@@ -434,6 +484,7 @@ class GameTableNotifier extends StateNotifier<GameTableState> {
 
   void _startTurnCountdown({bool reset = true}) {
     _turnCountdownTimer?.cancel();
+    if (_suspended) return;
     final totalSec = state.gameSettings.turnTimerSeconds;
     if (totalSec <= 0) {
       state = state.copyWith(turnSecondsRemaining: 0);
@@ -443,6 +494,7 @@ class GameTableNotifier extends StateNotifier<GameTableState> {
         ? totalSec
         : (state.turnSecondsRemaining > 0 ? state.turnSecondsRemaining : totalSec);
     state = state.copyWith(turnSecondsRemaining: initialRemaining);
+    if (_turnTimerPaused) return; // resumes in setTurnTimerPaused(false)
     _turnCountdownTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
       if (!mounted || state.isRoundOver || !isHumanTurn) {
         timer.cancel();
@@ -468,14 +520,19 @@ class GameTableNotifier extends StateNotifier<GameTableState> {
     if (!mounted || state.isRoundOver || !isHumanTurn) return;
     if (state.gameSettings.turnTimerSeconds <= 0) return; // Safeguard No Limit
     if (isDrawPhase) {
-      drawFromClosedDeck();
+      if (state.gameState.closedDeck.isEmpty && state.gameState.openPile.length == 1) {
+        drawFromOpenDeck();
+      } else {
+        drawFromClosedDeck();
+      }
       if (state.gameSettings.turnTimerSeconds > 0) {
         _startTurnCountdown(reset: true);
       }
     } else if (isDiscardPhase) {
-      Card? toDiscard = state.selectedCard;
+      final openDraw = state.gameState.cardDrawnFromOpenThisTurn;
+      Card? toDiscard = state.selectedCard == openDraw ? null : state.selectedCard;
       if (toDiscard == null) {
-        final allCards = _allGroupedCards();
+        final allCards = _allGroupedCards().where((card) => card != openDraw).toList();
         if (allCards.isNotEmpty) {
           final candidates = List<Card>.from(allCards);
           candidates.sort((a, b) => Scoring.getCardValue(b, effectiveHumanWildJoker).compareTo(Scoring.getCardValue(a, effectiveHumanWildJoker)));
@@ -639,6 +696,8 @@ class GameTableNotifier extends StateNotifier<GameTableState> {
   // --------------- Game Setup & Actions ---------------
 
   void startNewGame() {
+    _suspended = false;
+    _dealGeneration++;
     _engine = GameEngine();
     _groupIdCounter = 0;
     _opponentThreatTracker = OpponentThreatTracker();
@@ -700,7 +759,8 @@ class GameTableNotifier extends StateNotifier<GameTableState> {
       currentScore: initialScore,
       isHandLocked: false,
       gameSettings: state.gameSettings,
-      roundScores: state.roundScores,
+      aiLevel: state.aiLevel,
+      roundScores: const [], // a new game is a new match
       isRoundOver: false,
       dealerId: 'ai_bot_1',
       hasHumanOpenedJoker: initialHumanOpened,
@@ -748,6 +808,11 @@ class GameTableNotifier extends StateNotifier<GameTableState> {
   }
 
   void startNextRound() {
+    // Only from a finished round: a double tap or a late callback must not
+    // re-deal or wipe a deal in progress.
+    if (!state.isRoundOver || state.isTournamentOver) return;
+    _suspended = false;
+    _dealGeneration++;
     _engine = GameEngine();
     _groupIdCounter = 0;
     _opponentThreatTracker = OpponentThreatTracker();
@@ -870,8 +935,9 @@ class GameTableNotifier extends StateNotifier<GameTableState> {
 
     // If non-dealer is Maya Bot (firstPlayerIndex == 1), automatically trigger its first turn
     if (firstPlayerIndex == 1) {
+      final deal = _dealGeneration;
       Future.delayed(const Duration(milliseconds: 1400), () {
-        if (mounted && !state.isRoundOver) {
+        if (mounted && deal == _dealGeneration && !state.isRoundOver) {
           _triggerAITurn();
         }
       });
@@ -915,6 +981,7 @@ class GameTableNotifier extends StateNotifier<GameTableState> {
 
   void drawFromClosedDeck() {
     if (!isHumanTurn || !isDrawPhase || state.isHandLocked || state.isRoundOver) return;
+    if (state.gameState.closedDeck.isEmpty && state.gameState.openPile.length <= 1) return;
 
     final action = DrawFromClosedDeck(
       playerId: 'human_player',
@@ -1171,12 +1238,14 @@ class GameTableNotifier extends StateNotifier<GameTableState> {
   // --------------- Discard & Declare Flow ---------------
 
   HandPartitionResult discardAndDeclareSelectedCard([Card? explicitCard]) {
+    Card? cardToDiscard = explicitCard ?? state.selectedCard;
+    if (!canFinishWith(cardToDiscard)) {
+      throw StateError('A finish requires the current 14-card hand on your discard turn.');
+    }
     _turnCountdownTimer?.cancel();
     state = state.copyWith(isHandLocked: true);
 
-    Card? cardToDiscard = explicitCard ?? state.selectedCard;
-    final allCards = _allGroupedCards();
-    if (cardToDiscard == null && allCards.length == 14) {
+    if (cardToDiscard == null) {
       final deadwoodGroup = state.cardGroups.firstWhere(
         (g) => g.type == CardGroupType.deadwood && g.cards.isNotEmpty,
         orElse: () => state.cardGroups.last,
@@ -1210,13 +1279,10 @@ class GameTableNotifier extends StateNotifier<GameTableState> {
 
     final aiHand = aiPlayer.hand;
     // Optimally partition AI hand using HandPartitioner to find minimum count with best joker arrangement
-    final aiOptimalPartition = HandPartitioner.findBestPartition(
-      aiHand,
-      effectiveBotWildJoker,
-    );
     // On opponent wrong show, the winner gets 0 points!
     final int aiRoundScore = isHumanValid
-        ? aiOptimalPartition.penaltyScore
+        ? HandPartitioner.calculateOptimalDeadwood(aiHand, effectiveBotWildJoker,
+            maxPenalty: state.gameSettings.fullCountPenalty)
         : 0;
 
     final newHumanPlayer = Player(
@@ -1294,7 +1360,8 @@ class GameTableNotifier extends StateNotifier<GameTableState> {
       };
     }).toList();
 
-    final botHandGroups = aiOptimalPartition.groups.map((g) {
+    final botDisplayGroups = HandPartitioner.findBestPartition(aiHand, effectiveBotWildJoker).groups;
+    final botHandGroups = botDisplayGroups.map((g) {
       final grpScore = Scoring.calculateHandDeadwood(groups: [g.cards], wildJoker: wildJokerCard);
       return {
         'label': g.label,
@@ -1305,13 +1372,13 @@ class GameTableNotifier extends StateNotifier<GameTableState> {
     }).toList();
 
     final String humanSummaryStr = remainingGroups.map((g) => '${g.label}: [${g.cards.join(" ")}]').join(' | ');
-    final String botSummaryStr = aiOptimalPartition.groups.map((g) => '${g.label}: [${g.cards.join(" ")}]').join(' | ');
+    final String botSummaryStr = botDisplayGroups.map((g) => '${g.label}: [${g.cards.join(" ")}]').join(' | ');
 
     final String eventDetails = isHumanValid
         ? 'Valid declaration verified (${partitionResult.pureSequenceCount} pure seq, ${partitionResult.totalSequenceCount} total seq).\n'
           'Final Cards & Counts upon Declaration:\n'
           '• Human (Winner: 0 pts): $humanSummaryStr\n'
-          '• Maya Bot (Rearranged to least count: $aiRoundScore pts): $botSummaryStr'
+          '• Maya Bot (Round score: $aiRoundScore pts): $botSummaryStr'
         : 'Invalid declaration (Wrong Show): ${partitionResult.errorMessage}. Human penalized ${state.gameSettings.fullCountPenalty} pts.\n'
           'Final Cards & Counts upon Declaration:\n'
           '• Human (Wrong Show: ${state.gameSettings.fullCountPenalty} pts): $humanSummaryStr\n'
@@ -1354,8 +1421,17 @@ class GameTableNotifier extends StateNotifier<GameTableState> {
 
   // --------------- Drop Hand Flow ---------------
 
-  void dropCurrentHand() {
-    if (!isHumanTurn || state.isRoundOver) return;
+  /// A drop is only legal at the start of your turn, before drawing.
+  bool get canHumanDrop =>
+      isHumanTurn &&
+      isDrawPhase &&
+      !state.hasDrawnThisTurn &&
+      !state.isRoundOver &&
+      !state.isAwaitingHumanDeclarationShow;
+
+  /// Returns false when the drop was not allowed (nothing changed).
+  bool dropCurrentHand() {
+    if (!canHumanDrop) return false;
 
     final isFirstDrop = isHumanFirstDrop;
     final int dropPenalty = isFirstDrop
@@ -1443,6 +1519,7 @@ class GameTableNotifier extends StateNotifier<GameTableState> {
         },
       },
     );
+    return true;
   }
 
   // --------------- Card Group Management ---------------
@@ -1603,8 +1680,15 @@ class GameTableNotifier extends StateNotifier<GameTableState> {
   // --------------- AI Turn ---------------
 
   void _triggerAITurn() {
+    if (_suspended) return;
+    final deal = _dealGeneration;
+    final turn = state.gameState.turnNumber;
+    bool isCurrentTurn(GamePhase phase) => mounted && deal == _dealGeneration &&
+        !state.isRoundOver && state.gameState.currentPlayerId == 'ai_bot_1' &&
+        state.gameState.turnNumber == turn && state.gameState.phase == phase;
     Future.delayed(const Duration(milliseconds: 1000), () {
-      if (!mounted || state.isRoundOver) return;
+      if (!isCurrentTurn(GamePhase.DRAW_PHASE)) return;
+      try {
 
       final aiPlayerState =
           state.gameState.players.firstWhere((p) => p.id == 'ai_bot_1');
@@ -1640,7 +1724,9 @@ class GameTableNotifier extends StateNotifier<GameTableState> {
         useStrategySwitching: state.aiLevel != AILevel.beginner,
       );
       final drawResult = _botStrategy.decideDraw(knowledge, aiConfig, _opponentThreatTracker);
-      final bool chooseOpen = drawResult.choice == DrawChoice.openPile && state.gameState.openPile.isNotEmpty;
+      final bool chooseOpen = state.gameState.openPile.isNotEmpty &&
+          (drawResult.choice == DrawChoice.openPile ||
+            (state.gameState.closedDeck.isEmpty && state.gameState.openPile.length == 1));
       final Card? openCard = state.gameState.openPile.isNotEmpty ? state.gameState.openPile.last : null;
 
       GameState stateAfterDraw;
@@ -1713,7 +1799,8 @@ class GameTableNotifier extends StateNotifier<GameTableState> {
 
       // Discard decision after 1100ms
       Future.delayed(const Duration(milliseconds: 1100), () {
-        if (!mounted || state.isRoundOver) return;
+        if (!isCurrentTurn(GamePhase.DISCARD_PHASE)) return;
+        try {
 
         final handWith14 = state.gameState.players
             .firstWhere((p) => p.id == 'ai_bot_1')
@@ -1814,8 +1901,52 @@ class GameTableNotifier extends StateNotifier<GameTableState> {
             },
           },
         );
+        } catch (e, st) {
+          _recoverStuckAITurn(deal, e, st);
+        }
       });
+      } catch (e, st) {
+        _recoverStuckAITurn(deal, e, st);
+      }
     });
+  }
+
+  /// Safety net: if Maya's move throws, make a plain legal move instead of
+  /// leaving the game frozen on her turn.
+  void _recoverStuckAITurn(int deal, Object error, StackTrace stack) {
+    debugPrint('[Maya] AI turn failed, using fallback move: $error $stack');
+    if (!mounted || deal != _dealGeneration || state.isRoundOver) return;
+    if (state.gameState.currentPlayerId != 'ai_bot_1') return;
+    try {
+      var gs = state.gameState;
+      Card? takenFromOpen;
+      if (gs.phase == GamePhase.DRAW_PHASE) {
+        if (gs.closedDeck.isNotEmpty) {
+          gs = _engine.processAction(gs, DrawFromClosedDeck(
+            playerId: 'ai_bot_1', gameId: gs.gameId,
+            sequenceNumber: gs.turnNumber + 1, timestamp: DateTime.now()));
+        } else {
+          takenFromOpen = gs.openPile.last;
+          gs = _engine.processAction(gs, DrawFromOpenDeck(
+            playerId: 'ai_bot_1', gameId: gs.gameId,
+            sequenceNumber: gs.turnNumber + 1, timestamp: DateTime.now()));
+        }
+      }
+      if (gs.phase == GamePhase.DISCARD_PHASE) {
+        final hand = gs.players.firstWhere((p) => p.id == 'ai_bot_1').hand;
+        final card = hand.lastWhere((c) => c != takenFromOpen &&
+            c != gs.cardDrawnFromOpenThisTurn, orElse: () => hand.last);
+        gs = _engine.processAction(gs, DiscardCard(card,
+            playerId: 'ai_bot_1', gameId: gs.gameId,
+            sequenceNumber: gs.turnNumber + 1, timestamp: DateTime.now()));
+      }
+      state = state.copyWith(gameState: gs);
+      _logAction(player: 'Maya Bot', action: 'Recovered',
+          details: 'Maya made a fallback move after an internal error.');
+      if (isHumanTurn) _startTurnCountdown(reset: true);
+    } catch (e) {
+      debugPrint('[Maya] Fallback move failed too: $e');
+    }
   }
 
   void _notifyBotDeclaration(Card discardCard, HandPartitionResult botPartition) {

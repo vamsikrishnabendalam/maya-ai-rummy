@@ -25,10 +25,16 @@ class MultiplayerUser {
   final int currentStreak;
   final int bestWinStreak;
   final String? lastRewardDate; // YYYY-MM-DD
+  final String? challengeDate;
+  final int challengeWins;
+  final String? lastChallengeClaimDate;
   final bool isProfileComplete;
   final bool isGuest;
   final DateTime? createdAt;
   final DateTime? lastLoginAt;
+
+  /// Server-written subscription status (functions/premium.js).
+  final PremiumStatus premium;
 
   const MultiplayerUser({
     required this.uid,
@@ -57,11 +63,18 @@ class MultiplayerUser {
     this.currentStreak = 0,
     this.bestWinStreak = 0,
     this.lastRewardDate,
+    this.challengeDate,
+    this.challengeWins = 0,
+    this.lastChallengeClaimDate,
     this.isProfileComplete = false,
     this.isGuest = false,
     this.createdAt,
     this.lastLoginAt,
+    this.premium = PremiumStatus.none,
   });
+
+  /// Premium right now: active and its paid period hasn't ended.
+  bool get isPremium => premium.isActiveAt(DateTime.now());
 
   bool get isAdmin => role == 'ADMIN';
   bool get isBlocked => accountStatus == 'BLOCKED';
@@ -102,6 +115,7 @@ class MultiplayerUser {
     bool? isGuest,
     DateTime? createdAt,
     DateTime? lastLoginAt,
+    PremiumStatus? premium,
   }) {
     return MultiplayerUser(
       uid: uid ?? this.uid,
@@ -130,10 +144,14 @@ class MultiplayerUser {
       currentStreak: currentStreak ?? this.currentStreak,
       bestWinStreak: bestWinStreak ?? this.bestWinStreak,
       lastRewardDate: lastRewardDate ?? this.lastRewardDate,
+      challengeDate: challengeDate,
+      challengeWins: challengeWins,
+      lastChallengeClaimDate: lastChallengeClaimDate,
       isProfileComplete: isProfileComplete ?? this.isProfileComplete,
       isGuest: isGuest ?? this.isGuest,
       createdAt: createdAt ?? this.createdAt,
       lastLoginAt: lastLoginAt ?? this.lastLoginAt,
+      premium: premium ?? this.premium,
     );
   }
 
@@ -211,10 +229,55 @@ class MultiplayerUser {
       currentStreak: json['currentStreak'] ?? stats['currentStreak'] ?? 0,
       bestWinStreak: json['bestWinStreak'] ?? stats['bestWinStreak'] ?? 0,
       lastRewardDate: json['lastRewardDate'],
+      challengeDate: json['challengeDate'],
+      challengeWins: (json['challengeWins'] as num?)?.toInt() ?? 0,
+      lastChallengeClaimDate: json['lastChallengeClaimDate'],
       isProfileComplete: json['isProfileComplete'] ?? (json['email'] != null && !(json['isGuest'] ?? false)),
       isGuest: json['isGuest'] ?? false,
       createdAt: parseDate(json['createdAt']),
       lastLoginAt: parseDate(json['lastLoginAt']),
+      premium: PremiumStatus.fromJson(json['premium']),
+    );
+  }
+}
+
+/// The `premium` field on a player's profile. Only the server writes it.
+class PremiumStatus {
+  const PremiumStatus({
+    this.active = false,
+    this.expiresAt,
+    this.source,
+    this.basePlanId,
+    this.autoRenew = false,
+    this.state,
+  });
+
+  static const none = PremiumStatus();
+
+  final bool active;
+  final DateTime? expiresAt;
+
+  /// 'PLAY' (Google Play) or 'ADMIN' (granted by support).
+  final String? source;
+
+  /// 'monthly' or 'yearly'.
+  final String? basePlanId;
+  final bool autoRenew;
+  final String? state;
+
+  /// Expiry is checked here too, so ads come back on time even if a
+  /// cancellation notice from Google is late.
+  bool isActiveAt(DateTime now) => active && (expiresAt == null || expiresAt!.isAfter(now));
+
+  factory PremiumStatus.fromJson(dynamic json) {
+    if (json is! Map) return none;
+    return PremiumStatus(
+      active: json['active'] == true,
+      expiresAt: json['expiresAt'] is String ? DateTime.tryParse(json['expiresAt'] as String) : null,
+      source: json['source'] as String?,
+      basePlanId: json['basePlanId'] as String?,
+      autoRenew: json['autoRenew'] == true,
+      state: json['state'] as String?,
     );
   }
 }
